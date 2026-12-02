@@ -582,10 +582,10 @@ func (sp *SFTPPanel) populateStore(items []sftp.FileItem) {
 // AttachClient attaches active SFTP client for a specific tab session
 func (sp *SFTPPanel) AttachClient(sessionID, hostID string, client *sftp.Client, editorPref string) {
 	sp.sessMu.Lock()
-	defer sp.sessMu.Unlock()
 
 	if sp.client == client && sp.currentSessID == sessionID && sp.currentHostID == hostID {
 		sp.editorPref = editorPref
+		sp.sessMu.Unlock()
 		return
 	}
 
@@ -595,6 +595,7 @@ func (sp *SFTPPanel) AttachClient(sessionID, hostID string, client *sftp.Client,
 	sp.editorPref = editorPref
 
 	if client == nil || sessionID == "" {
+		sp.sessMu.Unlock()
 		sp.TreeView.SetModel(nil)
 		sp.ListStore.Clear()
 		sp.TreeView.SetModel(sp.ListStore)
@@ -622,26 +623,39 @@ func (sp *SFTPPanel) AttachClient(sessionID, hostID string, client *sftp.Client,
 		currentPath = client.CurrentDir()
 		sData.CurrentPath = currentPath
 	}
+
+	isTransferring := sData.Transfer.IsTransferring
+	transferFraction := sData.Transfer.Fraction
+	transferStatus := sData.Transfer.StatusText
+	lastStatus := sData.LastStatus
+	var cachedItems []sftp.FileItem
+	hasCachedItems := sData.Items != nil
+	if hasCachedItems {
+		cachedItems = make([]sftp.FileItem, len(sData.Items))
+		copy(cachedItems, sData.Items)
+	}
+	sp.sessMu.Unlock()
+
 	sp.PathEntry.SetText(currentPath)
 
-	if sData.Transfer.IsTransferring {
-		sp.ProgressBar.SetFraction(sData.Transfer.Fraction)
-		sp.StatusLabel.SetText(sData.Transfer.StatusText)
+	if isTransferring {
+		sp.ProgressBar.SetFraction(transferFraction)
+		sp.StatusLabel.SetText(transferStatus)
 		sp.CancelBtn.SetVisible(true)
 	} else {
 		sp.ProgressBar.SetFraction(0.0)
 		sp.CancelBtn.SetVisible(false)
-		if sData.LastStatus != "" {
-			sp.StatusLabel.SetText(sData.LastStatus)
-		} else if len(sData.Items) > 0 {
-			sp.StatusLabel.SetText(i18n.Tf("Элементов: %d", "Items: %d", len(sData.Items)))
+		if lastStatus != "" {
+			sp.StatusLabel.SetText(lastStatus)
+		} else if len(cachedItems) > 0 {
+			sp.StatusLabel.SetText(i18n.Tf("Элементов: %d", "Items: %d", len(cachedItems)))
 		} else {
 			sp.StatusLabel.SetText(i18n.T("Готово", "Ready"))
 		}
 	}
 
-	if sData.Items != nil {
-		sp.populateStore(sData.Items)
+	if hasCachedItems {
+		sp.populateStore(cachedItems)
 	} else {
 		go sp.loadDirectoryInternal(sessionID, client, currentPath)
 	}
@@ -658,6 +672,10 @@ func (sp *SFTPPanel) GetCurrentSessionID() string {
 func (sp *SFTPPanel) GetCurrentDir() string {
 	sp.sessMu.Lock()
 	defer sp.sessMu.Unlock()
+	return sp.currentDirLocked()
+}
+
+func (sp *SFTPPanel) currentDirLocked() string {
 	if sData, ok := sp.sessions[sp.currentSessID]; ok && sData.CurrentPath != "" {
 		return sData.CurrentPath
 	}
@@ -797,7 +815,7 @@ func (sp *SFTPPanel) UploadLocalFile(localPath string) {
 	}
 
 	fileName := filepath.Base(localPath)
-	remoteDest := joinRemotePath(sp.GetCurrentDir(), fileName)
+	remoteDest := joinRemotePath(sp.currentDirLocked(), fileName)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	sData.Transfer = SessionTransferState{
@@ -1162,15 +1180,17 @@ func (sp *SFTPPanel) triggerRemoteEdit(remotePath string) {
 	sp.sessMu.Lock()
 	sessionID := sp.currentSessID
 	hostID := sp.currentHostID
+	client := sp.client
+	editorPref := sp.editorPref
 	sp.sessMu.Unlock()
 
-	if sp.client == nil || sp.watcherMgr == nil || sessionID == "" {
+	if client == nil || sp.watcherMgr == nil || sessionID == "" {
 		return
 	}
 
 	sp.StatusLabel.SetText(i18n.T("Открытие в редакторе...", "Opening in editor..."))
 	downloadFn := func(localPath string) error {
-		return sp.client.DownloadFile(context.Background(), remotePath, localPath, nil)
+		return client.DownloadFile(context.Background(), remotePath, localPath, nil)
 	}
 
 	uploadFn := func(ctx context.Context, localPath, remPath string) error {
@@ -1182,7 +1202,7 @@ func (sp *SFTPPanel) triggerRemoteEdit(remotePath string) {
 				sp.StatusLabel.SetText(i18n.T("Сохранение на сервер: ", "Saving to server: ") + remoteBaseName(remPath))
 			}
 		})
-		err := sp.client.UploadFile(ctx, localPath, remPath, nil)
+		err := client.UploadFile(ctx, localPath, remPath, nil)
 		glib.IdleAdd(func() {
 			sp.sessMu.Lock()
 			isCurrent := (sp.currentSessID == sessionID)
@@ -1199,7 +1219,7 @@ func (sp *SFTPPanel) triggerRemoteEdit(remotePath string) {
 	}
 
 	go func() {
-		err := sp.watcherMgr.OpenForEditing(hostID, remotePath, downloadFn, uploadFn, sp.editorPref)
+		err := sp.watcherMgr.OpenForEditing(hostID, remotePath, downloadFn, uploadFn, editorPref)
 		glib.IdleAdd(func() {
 			sp.sessMu.Lock()
 			isCurrent := (sp.currentSessID == sessionID)

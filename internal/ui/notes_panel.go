@@ -105,16 +105,20 @@ func (np *NotesPanel) LoadSessionNotes(sess *session.Session) {
 	}()
 
 	if sess == nil {
+		np.mu.Lock()
+		np.lastSavedText = ""
+		np.mu.Unlock()
 		np.HeaderLabel.SetText(i18n.T("Заметки (нет открытых вкладок)", "Notes (no active tabs)"))
 		np.TextBuffer.SetText("")
 		np.TextView.SetSensitive(false)
-		np.lastSavedText = ""
 		return
 	}
 
+	np.mu.Lock()
+	np.lastSavedText = sess.Notes
+	np.mu.Unlock()
 	np.TextView.SetSensitive(true)
 	np.HeaderLabel.SetText(i18n.Tf("Заметки: %s", "Notes: %s", sess.Title))
-	np.lastSavedText = sess.Notes
 	np.TextBuffer.SetText(sess.Notes)
 }
 

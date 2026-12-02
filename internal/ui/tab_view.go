@@ -150,6 +150,7 @@ type TabView struct {
 	hasPlusTab             bool
 	lastPlusClick          time.Time
 	isClosingTab           bool
+	isReordering           bool
 	OnTabChanged           func(sess *session.Session)
 	OnTabClosed            func(sess *session.Session)
 	OnTabReordered         func()
@@ -373,6 +374,9 @@ func NewTabView() (*TabView, error) {
 	})
 
 	nb.Connect("page-reordered", func(_ *gtk.Notebook, child *gtk.Widget, pageNum uint) {
+		if tv.isReordering {
+			return
+		}
 		tv.SyncItemsWithNotebook()
 		if tv.OnTabReordered != nil {
 			tv.OnTabReordered()
@@ -2287,6 +2291,11 @@ func (tv *TabView) ReorderTabsByTargetIndex() {
 	if len(tv.items) <= 1 {
 		return
 	}
+	tv.isReordering = true
+	defer func() {
+		tv.isReordering = false
+	}()
+
 	sort.SliceStable(tv.items, func(i, j int) bool {
 		return tv.items[i].TargetTabIndex < tv.items[j].TargetTabIndex
 	})
