@@ -65,6 +65,37 @@ func TestStorageCRUD(t *testing.T) {
 		t.Fatalf("unexpected loaded host data: %+v", loadedHost)
 	}
 
+	// Test Wake-on-LAN fields round-trip
+	loadedHost.WoLEnabled = true
+	loadedHost.WoLMAC = "AA:BB:CC:DD:EE:FF"
+	loadedHost.WoLBroadcast = "192.168.88.255"
+	loadedHost.WoLDelay = 12
+	if err := store.SaveHost(loadedHost); err != nil {
+		t.Fatalf("failed to save host with WoL: %v", err)
+	}
+	reloadedWoL, err := store.GetHost("host-1")
+	if err != nil {
+		t.Fatalf("failed to reload host with WoL: %v", err)
+	}
+	if !reloadedWoL.WoLEnabled || reloadedWoL.WoLMAC != "AA:BB:CC:DD:EE:FF" || reloadedWoL.WoLBroadcast != "192.168.88.255" || reloadedWoL.WoLDelay != 12 {
+		t.Fatalf("unexpected WoL fields: %+v", reloadedWoL)
+	}
+
+	// Test Cloudflare Tunnel fields round-trip
+	reloadedWoL.CloudflareEnabled = true
+	reloadedWoL.CloudflareAccessID = "cf-id-123"
+	reloadedWoL.CloudflareAccessSecret = "cf-secret-456"
+	if err := store.SaveHost(reloadedWoL); err != nil {
+		t.Fatalf("failed to save host with Cloudflare fields: %v", err)
+	}
+	reloadedCF, err := store.GetHost("host-1")
+	if err != nil {
+		t.Fatalf("failed to reload host with Cloudflare fields: %v", err)
+	}
+	if !reloadedCF.CloudflareEnabled || reloadedCF.CloudflareAccessID != "cf-id-123" || reloadedCF.CloudflareAccessSecret != "cf-secret-456" {
+		t.Fatalf("unexpected Cloudflare fields: %+v", reloadedCF)
+	}
+
 	// Test Serial Host with SerialAutoBaud
 	serialHost := &Host{
 		ID:             "serial-1",

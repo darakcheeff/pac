@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/darakcheeff/pac/internal/engine/cloudflare"
 	"github.com/darakcheeff/pac/internal/engine/pty"
 	"github.com/darakcheeff/pac/internal/storage"
 	"golang.org/x/crypto/ssh"
@@ -137,6 +138,19 @@ func DialSSH(ctx context.Context, host *storage.Host, jumpClient *ssh.Client) (*
 		conn, err = jumpClient.Dial("tcp", targetAddr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("jump host dial failed: %w", err)
+		}
+	} else if host.CloudflareEnabled {
+		// Tunnel via built-in Cloudflare Tunnel (WebSocket) client
+		var err error
+		conn, err = cloudflare.Dial(ctx, cloudflare.Config{
+			Hostname:           host.Host,
+			AccessClientID:     host.CloudflareAccessID,
+			AccessClientSecret: host.CloudflareAccessSecret,
+			DialTimeout:        15 * time.Second,
+			KeepAliveInterval:  30 * time.Second,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("cloudflare tunnel dial failed: %w", err)
 		}
 	} else {
 		// Direct dial with TCP keepalive

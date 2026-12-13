@@ -101,6 +101,13 @@ func (s *Store) initSchema() error {
 			auto_sftp BOOLEAN DEFAULT 1,
 			ssh_keepalive_interval INTEGER DEFAULT 15,
 			ssh_keepalive_count_max INTEGER DEFAULT 3,
+			wol_enabled BOOLEAN DEFAULT 0,
+			wol_mac TEXT DEFAULT '',
+			wol_broadcast TEXT DEFAULT '255.255.255.255',
+			wol_delay INTEGER DEFAULT 0,
+			cloudflare_enabled BOOLEAN DEFAULT 0,
+			cloudflare_access_id TEXT DEFAULT '',
+			cloudflare_access_secret TEXT DEFAULT '',
 			serial_port TEXT,
 			serial_baud_rate INTEGER DEFAULT 115200,
 			serial_data_bits INTEGER DEFAULT 8,
@@ -189,6 +196,13 @@ func (s *Store) initSchema() error {
 	s.migrateColumn("hosts", "port_forwards", "TEXT")
 	s.migrateColumn("hosts", "ssh_keepalive_interval", "INTEGER DEFAULT 15")
 	s.migrateColumn("hosts", "ssh_keepalive_count_max", "INTEGER DEFAULT 3")
+	s.migrateColumn("hosts", "wol_enabled", "BOOLEAN DEFAULT 0")
+	s.migrateColumn("hosts", "wol_mac", "TEXT DEFAULT ''")
+	s.migrateColumn("hosts", "wol_broadcast", "TEXT DEFAULT '255.255.255.255'")
+	s.migrateColumn("hosts", "wol_delay", "INTEGER DEFAULT 0")
+	s.migrateColumn("hosts", "cloudflare_enabled", "BOOLEAN DEFAULT 0")
+	s.migrateColumn("hosts", "cloudflare_access_id", "TEXT DEFAULT ''")
+	s.migrateColumn("hosts", "cloudflare_access_secret", "TEXT DEFAULT ''")
 	s.migrateColumn("hosts", "serial_auto_baud", "BOOLEAN DEFAULT 0")
 	s.migrateColumn("hosts", "rdp_domain", "TEXT DEFAULT ''")
 	s.migrateColumn("hosts", "rdp_resolution", "TEXT DEFAULT 'dynamic'")
@@ -305,6 +319,8 @@ func (s *Store) DeleteGroup(id string) error {
 const hostSelectCols = `id, COALESCE(group_id, 'root'), name, COALESCE(description, ''), protocol, COALESCE(host, ''), COALESCE(port, 22), COALESCE(username, ''), COALESCE(auth_method, 'password'),
 	COALESCE(password, ''), COALESCE(key_path, ''), COALESCE(key_pass, ''), COALESCE(x11_forwarding, 0), COALESCE(proxy_jump_host, ''), COALESCE(port_forwards, '[]'), COALESCE(auto_sftp, 1),
 	COALESCE(ssh_keepalive_interval, 15), COALESCE(ssh_keepalive_count_max, 3),
+	COALESCE(wol_enabled, 0), COALESCE(wol_mac, ''), COALESCE(wol_broadcast, '255.255.255.255'), COALESCE(wol_delay, 0),
+	COALESCE(cloudflare_enabled, 0), COALESCE(cloudflare_access_id, ''), COALESCE(cloudflare_access_secret, ''),
 	COALESCE(serial_port, ''), COALESCE(serial_baud_rate, 115200), COALESCE(serial_data_bits, 8), COALESCE(serial_stop_bits, 1), COALESCE(serial_parity, 'N'), COALESCE(serial_auto_baud, 0),
 	COALESCE(rdp_domain, ''), COALESCE(rdp_resolution, 'dynamic'), COALESCE(rdp_color_depth, 32), COALESCE(rdp_clipboard, 1),
 	COALESCE(rdp_sound, 'pulse'), COALESCE(rdp_microphone, 0), COALESCE(rdp_shared_folder, ''), COALESCE(rdp_ignore_cert, 1),
@@ -333,6 +349,8 @@ func (s *Store) GetAllHosts() ([]Host, error) {
 			&h.ID, &h.GroupID, &h.Name, &h.Description, &h.Protocol, &h.Host, &h.Port, &h.Username, &h.AuthMethod,
 			&h.Password, &h.KeyPath, &h.KeyPass, &h.X11Forwarding, &h.ProxyJumpHost, &portForwardsJSON, &h.AutoSFTP,
 			&h.SSHKeepAliveInterval, &h.SSHKeepAliveCountMax,
+			&h.WoLEnabled, &h.WoLMAC, &h.WoLBroadcast, &h.WoLDelay,
+			&h.CloudflareEnabled, &h.CloudflareAccessID, &h.CloudflareAccessSecret,
 			&h.SerialPort, &h.SerialBaudRate, &h.SerialDataBits, &h.SerialStopBits, &h.SerialParity, &h.SerialAutoBaud,
 			&h.RDPDomain, &h.RDPResolution, &h.RDPColorDepth, &h.RDPClipboard, &h.RDPSound, &h.RDPMicrophone, &h.RDPSharedFolder, &h.RDPIgnoreCert, &h.RDPPerformance, &h.RDPFontSmoothing, &h.RDPEmbedded, &h.RDGatewayServer, &h.RDGatewayUsername, &h.RDGatewayPassword, &h.RDGatewayDomain,
 			&h.VNCPort, &h.VNCPassword, &h.VNCEmbedded, &h.VNCViewOnly, &h.VNCShared, &h.VNCScale, &h.VNCQuality, &h.VNCCompression, &h.VNCEncoding,
@@ -362,6 +380,8 @@ func (s *Store) GetHost(id string) (*Host, error) {
 		&h.ID, &h.GroupID, &h.Name, &h.Description, &h.Protocol, &h.Host, &h.Port, &h.Username, &h.AuthMethod,
 		&h.Password, &h.KeyPath, &h.KeyPass, &h.X11Forwarding, &h.ProxyJumpHost, &portForwardsJSON, &h.AutoSFTP,
 		&h.SSHKeepAliveInterval, &h.SSHKeepAliveCountMax,
+		&h.WoLEnabled, &h.WoLMAC, &h.WoLBroadcast, &h.WoLDelay,
+		&h.CloudflareEnabled, &h.CloudflareAccessID, &h.CloudflareAccessSecret,
 		&h.SerialPort, &h.SerialBaudRate, &h.SerialDataBits, &h.SerialStopBits, &h.SerialParity, &h.SerialAutoBaud,
 		&h.RDPDomain, &h.RDPResolution, &h.RDPColorDepth, &h.RDPClipboard, &h.RDPSound, &h.RDPMicrophone, &h.RDPSharedFolder, &h.RDPIgnoreCert, &h.RDPPerformance, &h.RDPFontSmoothing, &h.RDPEmbedded, &h.RDGatewayServer, &h.RDGatewayUsername, &h.RDGatewayPassword, &h.RDGatewayDomain,
 		&h.VNCPort, &h.VNCPassword, &h.VNCEmbedded, &h.VNCViewOnly, &h.VNCShared, &h.VNCScale, &h.VNCQuality, &h.VNCCompression, &h.VNCEncoding,
@@ -402,6 +422,8 @@ func (s *Store) SaveHost(h *Host) error {
 		id, group_id, name, description, protocol, host, port, username, auth_method,
 		password, key_path, key_pass, x11_forwarding, proxy_jump_host, port_forwards, auto_sftp,
 		ssh_keepalive_interval, ssh_keepalive_count_max,
+		wol_enabled, wol_mac, wol_broadcast, wol_delay,
+		cloudflare_enabled, cloudflare_access_id, cloudflare_access_secret,
 		serial_port, serial_baud_rate, serial_data_bits, serial_stop_bits, serial_parity, serial_auto_baud,
 		rdp_domain, rdp_resolution, rdp_color_depth, rdp_clipboard, rdp_sound, rdp_microphone, rdp_shared_folder,
 		rdp_ignore_cert, rdp_performance, rdp_font_smoothing, rdp_embedded,
@@ -409,7 +431,7 @@ func (s *Store) SaveHost(h *Host) error {
 		vnc_port, vnc_password, vnc_embedded, vnc_view_only, vnc_shared, vnc_scale, vnc_quality, vnc_compression, vnc_encoding,
 		terminal_type, font_name, color_scheme, scrollback_lines, enable_logging, log_path_format,
 		log_clean_ansi, restore_history, notes, sort_order, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
 		group_id = excluded.group_id,
 		name = excluded.name,
@@ -428,6 +450,13 @@ func (s *Store) SaveHost(h *Host) error {
 		auto_sftp = excluded.auto_sftp,
 		ssh_keepalive_interval = excluded.ssh_keepalive_interval,
 		ssh_keepalive_count_max = excluded.ssh_keepalive_count_max,
+		wol_enabled = excluded.wol_enabled,
+		wol_mac = excluded.wol_mac,
+		wol_broadcast = excluded.wol_broadcast,
+		wol_delay = excluded.wol_delay,
+		cloudflare_enabled = excluded.cloudflare_enabled,
+		cloudflare_access_id = excluded.cloudflare_access_id,
+		cloudflare_access_secret = excluded.cloudflare_access_secret,
 		serial_port = excluded.serial_port,
 		serial_baud_rate = excluded.serial_baud_rate,
 		serial_data_bits = excluded.serial_data_bits,
@@ -474,6 +503,8 @@ func (s *Store) SaveHost(h *Host) error {
 		h.ID, h.GroupID, h.Name, h.Description, h.Protocol, h.Host, h.Port, h.Username, h.AuthMethod,
 		h.Password, h.KeyPath, h.KeyPass, h.X11Forwarding, h.ProxyJumpHost, string(portForwardsJSON), h.AutoSFTP,
 		kaInterval, kaCount,
+		h.WoLEnabled, h.WoLMAC, h.WoLBroadcast, h.WoLDelay,
+		h.CloudflareEnabled, h.CloudflareAccessID, h.CloudflareAccessSecret,
 		h.SerialPort, h.SerialBaudRate, h.SerialDataBits, h.SerialStopBits, h.SerialParity, h.SerialAutoBaud,
 		h.RDPDomain, h.RDPResolution, h.RDPColorDepth, h.RDPClipboard, h.RDPSound, h.RDPMicrophone, h.RDPSharedFolder,
 		h.RDPIgnoreCert, h.RDPPerformance, h.RDPFontSmoothing, h.RDPEmbedded,

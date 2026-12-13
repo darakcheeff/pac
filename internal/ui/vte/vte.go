@@ -47,6 +47,11 @@ static char* get_tail_clean_text(VteTerminal* term, glong max_lines) {
         return vte_terminal_get_text_format(term, VTE_FORMAT_TEXT);
     }
     glong end_row = (glong)gtk_adjustment_get_upper(vadj);
+    glong cur_col = 0, cur_row = 0;
+    vte_terminal_get_cursor_position(term, &cur_col, &cur_row);
+    if (cur_row + 1 > end_row) {
+        end_row = cur_row + 1;
+    }
     glong rows = vte_terminal_get_row_count(term);
     if (end_row < rows) {
         end_row = rows;
@@ -55,14 +60,14 @@ static char* get_tail_clean_text(VteTerminal* term, glong max_lines) {
     if (start_row < 0) {
         start_row = 0;
     }
-    return vte_terminal_get_text_range_format(term, VTE_FORMAT_TEXT, start_row, 0, end_row, -1, NULL);
+    glong cols = vte_terminal_get_column_count(term);
+    glong end_col = cols > 0 ? cols - 1 : 0;
+    return vte_terminal_get_text_range_format(term, VTE_FORMAT_TEXT, start_row, 0, end_row, end_col, NULL);
 }
 
 static char* get_visible_clean_text(VteTerminal* term) {
     if (!term) return NULL;
-    glong rows = vte_terminal_get_row_count(term);
-    if (rows <= 0) rows = 24;
-    return get_tail_clean_text(term, rows);
+    return vte_terminal_get_text_format(term, VTE_FORMAT_TEXT);
 }
 
 static void scroll_terminal_to_bottom(VteTerminal* term) {
@@ -220,9 +225,14 @@ extern int goOnVteKeyPress(GtkWidget* widget, guint keyval);
 extern void goOnVteDirectoryChanged(GtkWidget* widget, char* uri);
 extern void goOnVteTitleChanged(GtkWidget* widget, char* title);
 extern void goOnVteContentsChanged(GtkWidget* widget);
+extern void goOnVteBell(GtkWidget* widget);
 
 static void on_vte_contents_changed(VteTerminal* term, gpointer user_data) {
     goOnVteContentsChanged((GtkWidget*)term);
+}
+
+static void on_vte_bell(VteTerminal* term, gpointer user_data) {
+    goOnVteBell((GtkWidget*)term);
 }
 
 static void on_vte_directory_uri_changed(VteTerminal* term, gpointer user_data) {
@@ -389,6 +399,7 @@ static void configure_vte_terminal(GtkWidget* w) {
     g_signal_connect(w, "current-directory-uri-changed", G_CALLBACK(on_vte_directory_uri_changed), NULL);
     g_signal_connect(w, "window-title-changed", G_CALLBACK(on_vte_window_title_changed), NULL);
     g_signal_connect(w, "contents-changed", G_CALLBACK(on_vte_contents_changed), NULL);
+    g_signal_connect(w, "bell", G_CALLBACK(on_vte_bell), NULL);
 }
 
 static int create_vte_native_pty(GtkWidget* term, char* slave_path, size_t slave_path_len, GError** error) {
@@ -635,6 +646,22 @@ func goOnVteContentsChanged(widget *C.GtkWidget) {
 	}
 }
 
+//export goOnVteBell
+func goOnVteBell(widget *C.GtkWidget) {
+	termRegistryMu.Lock()
+	t := termRegistry[uintptr(unsafe.Pointer(widget))]
+	termRegistryMu.Unlock()
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	cb := t.OnBell
+	t.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
 //export goOnVteKeyPress
 func goOnVteKeyPress(widget *C.GtkWidget, keyval C.guint) C.int {
 	termRegistryMu.Lock()
@@ -670,6 +697,7 @@ type Terminal struct {
 	OnReconnect        func()
 	OnDirectoryChanged func(path string)
 	OnContentsChanged  func()
+	OnBell             func()
 	isDisconnected     bool
 	mu                 sync.Mutex
 }
@@ -1021,6 +1049,7 @@ func (t *Terminal) Destroy() {
 	unregisterTerminal(t)
 	t.mu.Lock()
 	t.OnContentsChanged = nil
+	t.OnBell = nil
 	t.OnDirectoryChanged = nil
 	t.OnReconnect = nil
 	t.OnResize = nil

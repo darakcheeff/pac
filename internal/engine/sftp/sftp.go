@@ -69,6 +69,13 @@ func (c *Client) IsLocal() bool {
 	return c.isLocal
 }
 
+// IsClosed returns true if the SFTP client has been explicitly closed.
+func (c *Client) IsClosed() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.closed
+}
+
 // NewClient initializes SFTP client on top of existing SSH client
 func NewClient(sshClient *ssh.Client) (*Client, error) {
 	sftpClient, err := sftp.NewClient(sshClient)

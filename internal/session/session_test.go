@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/darakcheeff/pac/internal/engine/sftp"
 	"github.com/darakcheeff/pac/internal/storage"
 )
 
@@ -52,5 +53,48 @@ func TestSessionManagerAndGlobalSearch(t *testing.T) {
 	}
 	if matches[0].HostName != "DB Server" || matches[0].SessionID != "s2" {
 		t.Fatalf("unexpected match: %+v", matches[0])
+	}
+}
+
+func TestSessionSFTPLifecycle(t *testing.T) {
+	cl := sftp.NewLocalClient(t.TempDir())
+	if cl.IsClosed() {
+		t.Fatalf("expected new local sftp client to be open")
+	}
+
+	s := &Session{
+		ID:         "sess-sftp",
+		SFTPClient: cl,
+	}
+
+	if got := s.GetSFTPClient(); got != cl {
+		t.Fatalf("expected GetSFTPClient() to return active client, got %v", got)
+	}
+
+	var invokedWith *sftp.Client
+	s.SetOnSFTPReady(func(ready *sftp.Client) {
+		invokedWith = ready
+	})
+	if invokedWith != cl {
+		t.Fatalf("expected SetOnSFTPReady to invoke immediately with active client, got %v", invokedWith)
+	}
+
+	// Closing session clears SFTPClient and closes it
+	if err := s.Close(); err != nil {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
+	if !cl.IsClosed() {
+		t.Fatalf("expected sftp client to be closed after Session.Close()")
+	}
+	if got := s.GetSFTPClient(); got != nil {
+		t.Fatalf("expected GetSFTPClient() to return nil after Close, got %v", got)
+	}
+
+	calledAfterClose := false
+	s.SetOnSFTPReady(func(_ *sftp.Client) {
+		calledAfterClose = true
+	})
+	if calledAfterClose {
+		t.Fatalf("expected SetOnSFTPReady not to invoke after Session.Close()")
 	}
 }

@@ -25,6 +25,7 @@ import (
 	engineSSH "github.com/darakcheeff/pac/internal/engine/ssh"
 	"github.com/darakcheeff/pac/internal/engine/vnc"
 	"github.com/darakcheeff/pac/internal/engine/watcher"
+	"github.com/darakcheeff/pac/internal/engine/wol"
 	"github.com/darakcheeff/pac/internal/i18n"
 	"github.com/darakcheeff/pac/internal/migration"
 	"github.com/darakcheeff/pac/internal/session"
@@ -41,7 +42,7 @@ import (
 var appIconBytes []byte
 
 // AppVersion represents the current application release/build version
-const AppVersion = "v1.1.4"
+const AppVersion = "v1.1.5"
 
 // AppWindow represents the primary application window
 type AppWindow struct {
@@ -56,6 +57,7 @@ type AppWindow struct {
 	TabView      *TabView
 	NotesPanel   *NotesPanel
 	BroadcastBar *BroadcastBar
+	MetricsBar   *MetricsBar
 	StatusBar    *gtk.Statusbar
 	StatusLabel  *gtk.Label
 
@@ -617,6 +619,7 @@ func NewAppWindow(store *storage.Store) (*AppWindow, error) {
 	tabView, _ := NewTabView()
 	notesPanel, _ := NewNotesPanel(store)
 	broadcastBar, _ := NewBroadcastBar(manager)
+	metricsBar, _ := NewMetricsBar()
 
 	// Left vertical split: Hosts (top) + SFTP (bottom)
 	leftPaned.Pack1(hostTree.Box, true, false)
@@ -647,6 +650,9 @@ func NewAppWindow(store *storage.Store) (*AppWindow, error) {
 	mainBox.PackStart(broadcastBar.Box, false, false, 0)
 	broadcastBar.Box.Hide()
 
+	// 4b. Agentless Host Metrics Bar (toggleable via toolbar, hidden by default)
+	mainBox.PackStart(metricsBar.Box, false, false, 0)
+
 	// 5. StatusBar
 	statusBar, _ := gtk.StatusbarNew()
 	statusLabel, _ := gtk.LabelNew(fmt.Sprintf("[%s] %s", AppVersion, i18n.T("Готово к работе", "Ready")))
@@ -666,6 +672,7 @@ func NewAppWindow(store *storage.Store) (*AppWindow, error) {
 		TabView:      tabView,
 		NotesPanel:   notesPanel,
 		BroadcastBar: broadcastBar,
+		MetricsBar:   metricsBar,
 		StatusBar:    statusBar,
 		StatusLabel:  statusLabel,
 		store:               store,
@@ -691,6 +698,10 @@ func NewAppWindow(store *storage.Store) (*AppWindow, error) {
 		initTheme = "light"
 	}
 	app.applyTheme(initTheme)
+
+	if savedMetrics, mErr := store.GetSetting("show_metrics_bar"); mErr == nil && savedMetrics == "1" {
+		metricsBar.SetVisible(true)
+	}
 
 	// Periodic auto-save of active session state (every 4 minutes, saving only changed delta)
 	go func() {
@@ -838,6 +849,15 @@ func (app *AppWindow) setupMenuAndToolbar() {
 		app.ToggleNotesPanel()
 	})
 	app.ToolBar.Insert(btnNotes, -1)
+
+	// 7b. Toggle Host Metrics Bar
+	btnMetrics, _ := gtk.ToolButtonNew(nil, i18n.T("Метрики хоста", "Host Metrics"))
+	btnMetrics.SetIconName("utilities-system-monitor-symbolic")
+	btnMetrics.SetTooltipText(i18n.T("Показать / скрыть панель метрик хоста (CPU / RAM / Disk / Load)", "Show / hide host metrics bar (CPU / RAM / Disk / Load)"))
+	btnMetrics.Connect("clicked", func() {
+		app.ToggleMetricsBar()
+	})
+	app.ToolBar.Insert(btnMetrics, -1)
 
 	// 8. Import from Ásbrú / PAC
 	btnImport, _ := gtk.ToolButtonNew(nil, i18n.T("Импорт из Ásbrú / PAC", "Import from Ásbrú / PAC"))
@@ -1060,20 +1080,30 @@ func (app *AppWindow) setupSignals() {
 	}
 
 	app.TabView.OnTabChanged = func(sess *session.Session) {
+		if app.MetricsBar != nil {
+			app.MetricsBar.SetSession(sess)
+		}
 		if sess != nil {
+			if sess.Host != nil {
+				app.HostTree.SelectHost(sess.Host.ID)
+			} else {
+				app.HostTree.SelectHost("")
+			}
 			app.NotesPanel.LoadSessionNotes(sess)
-			if sess.SFTPClient != nil {
+			if sftpCl := sess.GetSFTPClient(); sftpCl != nil {
 				hostID := ""
 				if sess.Host != nil {
 					hostID = sess.Host.ID
 				}
-				app.SFTPPanel.AttachClient(sess.ID, hostID, sess.SFTPClient, app.settings.DefaultEditor)
+				app.SFTPPanel.AttachClient(sess.ID, hostID, sftpCl, app.settings.DefaultEditor)
 			} else {
 				app.SFTPPanel.AttachClient("", "", nil, app.settings.DefaultEditor)
 			}
 			if sess.Host != nil {
 				app.SetStatus(i18n.Tf("Сессия: %s (%s) | Протокол: %s", "Session: %s (%s) | Protocol: %s", sess.Title, sess.Host.Host, sess.Host.Protocol))
 			}
+		} else {
+			app.HostTree.SelectHost("")
 		}
 	}
 
@@ -1128,6 +1158,62 @@ func (app *AppWindow) setupSignals() {
 		if item != nil && item.FocusedPane != nil && item.FocusedPane.Search != nil {
 			item.FocusedPane.Search.Show()
 		}
+	}
+
+	app.TabView.OnToggleRecordingRequested = func(sess *session.Session) {
+		if sess == nil {
+			return
+		}
+		if sess.IsRecording() {
+			castPath, err := sess.StopRecording()
+			app.TabView.UpdateTabTitleForSession(sess)
+			if err != nil {
+				app.SetStatus(i18n.T("Ошибка остановки записи: ", "Error stopping recording: ") + err.Error())
+			} else {
+				app.SetStatus(i18n.Tf("Запись сохранена: %s", "Recording saved: %s", castPath))
+			}
+			return
+		}
+		cols, rows := 80, 24
+		if tab := app.TabView.FindTabBySession(sess); tab != nil {
+			for _, p := range tab.Panes {
+				if p.Session == sess && p.Terminal != nil {
+					if c := p.Terminal.GetColumnCount(); c > 0 {
+						cols = c
+					}
+					if r := p.Terminal.GetRowCount(); r > 0 {
+						rows = r
+					}
+					break
+				}
+			}
+		}
+		castPath, err := sess.StartRecording(app.settings.DefaultLogsDir, cols, rows)
+		app.TabView.UpdateTabTitleForSession(sess)
+		if err != nil {
+			app.SetStatus(i18n.T("Ошибка запуска записи: ", "Error starting recording: ") + err.Error())
+			app.ShowError(i18n.T("Ошибка записи сессии", "Recording Error"), err.Error())
+		} else {
+			app.SetStatus(i18n.Tf("Идёт запись (asciinema): %s", "Recording (asciinema): %s", castPath))
+		}
+	}
+
+	app.HostTree.OnWakeHost = func(host *storage.Host) {
+		if host == nil || strings.TrimSpace(host.WoLMAC) == "" {
+			return
+		}
+		app.SetStatus(i18n.Tf("Отправка Wake-on-LAN на %s (%s)...", "Sending Wake-on-LAN to %s (%s)...", host.Name, host.WoLMAC))
+		go func() {
+			err := wol.SendMagicPacket(host.WoLMAC, host.WoLBroadcast, 9)
+			glib.IdleAdd(func() {
+				if err != nil {
+					app.SetStatus(i18n.T("Ошибка Wake-on-LAN: ", "Wake-on-LAN error: ") + err.Error())
+					app.ShowError("Wake-on-LAN", err.Error())
+				} else {
+					app.SetStatus(i18n.Tf("Wake-on-LAN пакет отправлен: %s (%s)", "Wake-on-LAN packet sent: %s (%s)", host.Name, host.WoLMAC))
+				}
+			})
+		}()
 	}
 
 	app.TabView.OnEditHostRequested = func(host *storage.Host) {
@@ -1347,6 +1433,7 @@ func (app *AppWindow) ConnectToHost(host *storage.Host) {
 	bridge := pty.FromSlave(slaveFile)
 
 	go func() {
+		app.sendWakeOnLANIfEnabled(host)
 		var jumpClient *cryptoSsh.Client
 		if host.ProxyJumpHost != "" {
 			log.Printf("[APP] ProxyJump configured: %s", host.ProxyJumpHost)
@@ -1392,8 +1479,8 @@ func (app *AppWindow) ConnectToHost(host *storage.Host) {
 			_, _ = app.TabView.AddTab(sess, term)
 			app.NotesPanel.LoadSessionNotes(sess)
 
-			if sess.SFTPClient != nil {
-				app.SFTPPanel.AttachClient(sess.ID, host.ID, sess.SFTPClient, app.settings.DefaultEditor)
+			if sftpCl := sess.GetSFTPClient(); sftpCl != nil {
+				app.SFTPPanel.AttachClient(sess.ID, host.ID, sftpCl, app.settings.DefaultEditor)
 			}
 
 			app.SetStatus(i18n.Tf("Подключено: %s (%s)", "Connected: %s (%s)", host.Name, host.Host))
@@ -1450,6 +1537,7 @@ func (app *AppWindow) connectToRDP(host *storage.Host) {
 		log.Printf("[APP] Embedded RDP socket realized with XID=0x%x", xid)
 
 		go func() {
+			app.sendWakeOnLANIfEnabled(host)
 			rdpSess, err := rdp.ConnectRDP(context.Background(), host, xid, jumpClient)
 			glib.IdleAdd(func() {
 				if err != nil {
@@ -1473,6 +1561,7 @@ func (app *AppWindow) connectToRDP(host *storage.Host) {
 	} else {
 		// Launch in separate standalone window
 		go func() {
+			app.sendWakeOnLANIfEnabled(host)
 			rdpSess, err := rdp.ConnectRDP(context.Background(), host, 0, jumpClient)
 			glib.IdleAdd(func() {
 				if err != nil {
@@ -1537,6 +1626,7 @@ func (app *AppWindow) connectToVNC(host *storage.Host) {
 		log.Printf("[APP] Embedded VNC socket realized with XID=0x%x", xid)
 
 		go func() {
+			app.sendWakeOnLANIfEnabled(host)
 			vncSess, err := vnc.ConnectVNC(context.Background(), host, xid, jumpClient)
 			glib.IdleAdd(func() {
 				if err != nil {
@@ -1560,6 +1650,7 @@ func (app *AppWindow) connectToVNC(host *storage.Host) {
 	} else {
 		// Launch in separate standalone window
 		go func() {
+			app.sendWakeOnLANIfEnabled(host)
 			vncSess, err := vnc.ConnectVNC(context.Background(), host, 0, jumpClient)
 			glib.IdleAdd(func() {
 				if err != nil {
@@ -1809,8 +1900,8 @@ func (app *AppWindow) RestoreSavedSessions() {
 				app.TabView.ReorderTabsByTargetIndex()
 
 				app.NotesPanel.LoadSessionNotes(sess)
-				if sess.SFTPClient != nil {
-					app.SFTPPanel.AttachClient(sess.ID, hostCopy.ID, sess.SFTPClient, app.settings.DefaultEditor)
+				if sftpCl := sess.GetSFTPClient(); sftpCl != nil {
+					app.SFTPPanel.AttachClient(sess.ID, hostCopy.ID, sftpCl, app.settings.DefaultEditor)
 				}
 
 				app.attachSessionExitHandler(sess, term, hostCopy, savedState.Title)
@@ -1954,6 +2045,7 @@ func (app *AppWindow) restoreSplitPane(tabItem *TabItem, st storage.SavedSession
 			sess.ID = st.ID
 			sess.Notes = st.Notes
 			app.manager.Register(sess)
+			app.setupSessionDirectorySync(sess, term)
 
 			term.OnResize = func(rows, cols int) {
 				sess.Resize(rows, cols)
@@ -2228,9 +2320,47 @@ func (app *AppWindow) SaveAllSessionStateSync() {
 	app.persistPaneSnapshotsDelta(snapshots, curPage)
 }
 
+// ToggleMetricsBar shows or hides the agentless host metrics bar and persists preference.
+func (app *AppWindow) ToggleMetricsBar() {
+	if app.MetricsBar == nil {
+		return
+	}
+	next := !app.MetricsBar.IsVisible()
+	app.MetricsBar.SetVisible(next)
+	val := "0"
+	if next {
+		val = "1"
+	}
+	_ = app.store.SaveSetting("show_metrics_bar", val)
+}
+
+func (app *AppWindow) sendWakeOnLANIfEnabled(host *storage.Host) {
+	if host == nil || !host.WoLEnabled || strings.TrimSpace(host.WoLMAC) == "" {
+		return
+	}
+	err := wol.SendMagicPacket(host.WoLMAC, host.WoLBroadcast, 9)
+	if err != nil {
+		log.Printf("[WoL] Failed sending magic packet for %s (%s): %v", host.Name, host.WoLMAC, err)
+		glib.IdleAdd(func() {
+			app.SetStatus(i18n.T("Ошибка Wake-on-LAN: ", "Wake-on-LAN error: ") + err.Error())
+		})
+		return
+	}
+	log.Printf("[WoL] Magic packet sent for %s (%s)", host.Name, host.WoLMAC)
+	if host.WoLDelay > 0 {
+		glib.IdleAdd(func() {
+			app.SetStatus(i18n.Tf("Wake-on-LAN отправлен (%s), ожидание %d сек...", "Wake-on-LAN sent (%s), waiting %ds...", host.WoLMAC, host.WoLDelay))
+		})
+		time.Sleep(time.Duration(host.WoLDelay) * time.Second)
+	}
+}
+
 // Quit saves session states and exits cleanly
 func (app *AppWindow) Quit() {
 	log.Printf("[APP] Application quit requested. Active sessions: %d", len(app.manager.GetAll()))
+	if app.MetricsBar != nil {
+		app.MetricsBar.Close()
+	}
 	if app.settings.AutoRestoreSessions {
 		app.SaveAllSessionStateSync()
 	}
@@ -2290,10 +2420,17 @@ func (app *AppWindow) setSessionDisconnected(sess *session.Session, term *vte.Te
 		}
 
 		bridge := pty.FromSlave(slaveFile)
+		oldSessID := ""
+		if sess != nil {
+			oldSessID = sess.ID
+		}
 		go func() {
 			if sess != nil {
 				_ = sess.Close()
 				app.manager.Unregister(sess.ID)
+			}
+			if oldSessID != "" {
+				app.SFTPPanel.RemoveSession(oldSessID)
 			}
 			jumpClient := app.resolveJumpClient(host)
 			newSess, err := session.StartSessionWithBridge(context.Background(), host, tabTitle, app.settings.DefaultLogsDir, bridge, jumpClient)
@@ -2309,6 +2446,7 @@ func (app *AppWindow) setSessionDisconnected(sess *session.Session, term *vte.Te
 				app.manager.Register(newSess)
 
 				app.TabView.UpdateSessionForTerminal(term, newSess)
+				app.setupSessionDirectorySync(newSess, term)
 
 				term.OnResize = func(rows, cols int) {
 					newSess.Resize(rows, cols)
@@ -2319,8 +2457,8 @@ func (app *AppWindow) setSessionDisconnected(sess *session.Session, term *vte.Te
 					newSess.Resize(rows, cols)
 				}
 
-				if newSess.SFTPClient != nil {
-					app.SFTPPanel.AttachClient(newSess.ID, host.ID, newSess.SFTPClient, app.settings.DefaultEditor)
+				if sftpCl := newSess.GetSFTPClient(); sftpCl != nil {
+					app.SFTPPanel.AttachClient(newSess.ID, host.ID, sftpCl, app.settings.DefaultEditor)
 				}
 
 				app.SetStatus(i18n.Tf("Подключено: %s (%s)", "Connected: %s (%s)", host.Name, host.Host))
@@ -2430,8 +2568,11 @@ func (app *AppWindow) setupSessionDirectorySync(sess *session.Session, term *vte
 	if sess == nil {
 		return
 	}
-	sess.OnSFTPReady = func(sftpCl *sftp.Client) {
+	sess.SetOnSFTPReady(func(sftpCl *sftp.Client) {
 		glib.IdleAdd(func() {
+			if sftpCl == nil || sftpCl.IsClosed() {
+				return
+			}
 			currTab := app.TabView.GetCurrentTab()
 			if currTab == nil {
 				return
@@ -2450,7 +2591,7 @@ func (app *AppWindow) setupSessionDirectorySync(sess *session.Session, term *vte
 				app.SFTPPanel.AttachClient(sess.ID, hostID, sftpCl, app.settings.DefaultEditor)
 			}
 		})
-	}
+	})
 	if term != nil {
 		term.OnDirectoryChanged = func(path string) {
 			sess.NotifyDirectory(path)
@@ -2458,12 +2599,12 @@ func (app *AppWindow) setupSessionDirectorySync(sess *session.Session, term *vte
 	}
 	sess.OnDirectoryChanged = func(dirPath string) {
 		if dirPath == "~" {
-			if sess.SFTPClient != nil {
-				dirPath = sess.SFTPClient.CurrentDir()
+			if sftpCl := sess.GetSFTPClient(); sftpCl != nil {
+				dirPath = sftpCl.CurrentDir()
 			}
 		} else if strings.HasPrefix(dirPath, "~/") {
-			if sess.SFTPClient != nil {
-				dirPath = path.Join(sess.SFTPClient.CurrentDir(), strings.TrimPrefix(dirPath, "~/"))
+			if sftpCl := sess.GetSFTPClient(); sftpCl != nil {
+				dirPath = path.Join(sftpCl.CurrentDir(), strings.TrimPrefix(dirPath, "~/"))
 			}
 		}
 		glib.IdleAdd(func() {
@@ -2482,13 +2623,13 @@ func (app *AppWindow) setupSessionDirectorySync(sess *session.Session, term *vte
 				if sess.Host != nil {
 					hostID = sess.Host.ID
 				}
-				if app.SFTPPanel.GetCurrentSessionID() != sess.ID && sess.SFTPClient != nil {
-					app.SFTPPanel.AttachClient(sess.ID, hostID, sess.SFTPClient, app.settings.DefaultEditor)
+				if sftpCl := sess.GetSFTPClient(); sftpCl != nil && app.SFTPPanel.GetCurrentSessionID() != sess.ID {
+					app.SFTPPanel.AttachClient(sess.ID, hostID, sftpCl, app.settings.DefaultEditor)
 				}
 				app.SFTPPanel.LoadDirectory(dirPath)
 			} else {
-				if sess.SFTPClient != nil {
-					sess.SFTPClient.SetCurrentDir(dirPath)
+				if sftpCl := sess.GetSFTPClient(); sftpCl != nil {
+					sftpCl.SetCurrentDir(dirPath)
 					app.SFTPPanel.InvalidateSessionCache(sess.ID, dirPath)
 				}
 			}

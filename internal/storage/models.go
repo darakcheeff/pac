@@ -70,6 +70,17 @@ type Host struct {
 	SSHKeepAliveInterval int           `json:"ssh_keepalive_interval"` // Interval in seconds (default 15, 0 to disable)
 	SSHKeepAliveCountMax int           `json:"ssh_keepalive_count_max"` // Max missed keepalives before drop (default 3)
 
+	// Wake-on-LAN options
+	WoLEnabled   bool   `json:"wol_enabled"`
+	WoLMAC       string `json:"wol_mac"`
+	WoLBroadcast string `json:"wol_broadcast"`
+	WoLDelay     int    `json:"wol_delay"` // Seconds to wait after sending WoL before connecting
+
+	// Cloudflare Tunnel (WebSocket) options
+	CloudflareEnabled      bool   `json:"cloudflare_enabled"`
+	CloudflareAccessID     string `json:"cloudflare_access_id,omitempty"`
+	CloudflareAccessSecret string `json:"cloudflare_access_secret,omitempty"`
+
 	// Serial options
 	SerialPort     string `json:"serial_port"`
 	SerialBaudRate int    `json:"serial_baud_rate"`

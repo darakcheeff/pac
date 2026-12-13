@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/darakcheeff/pac/internal/engine/cloudflare"
 	"github.com/darakcheeff/pac/internal/storage"
 	cryptoSsh "golang.org/x/crypto/ssh"
 )
@@ -117,6 +118,20 @@ func ConnectRDP(ctx context.Context, host *storage.Host, socketXID uint, jumpCli
 			}
 		}()
 		log.Printf("[RDP] Local SSH tunnel established on 127.0.0.1:%d -> %s:%d", targetPort, host.Host, host.Port)
+	} else if host.CloudflareEnabled {
+		log.Printf("[RDP] Setting up Cloudflare Tunnel proxy to %s...", host.Host)
+		l, localPort, cfErr := cloudflare.StartLocalProxy(ctx, cloudflare.Config{
+			Hostname:           host.Host,
+			AccessClientID:     host.CloudflareAccessID,
+			AccessClientSecret: host.CloudflareAccessSecret,
+		})
+		if cfErr != nil {
+			return nil, fmt.Errorf("failed to create local Cloudflare proxy for RDP: %w", cfErr)
+		}
+		tunnel = l
+		targetHost = "127.0.0.1"
+		targetPort = localPort
+		log.Printf("[RDP] Local Cloudflare proxy established on 127.0.0.1:%d -> %s", targetPort, host.Host)
 	}
 
 	args := BuildRDPArgs(host, targetHost, targetPort, socketXID)

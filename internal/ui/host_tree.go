@@ -28,6 +28,7 @@ type HostTree struct {
 	TreeStore     *gtk.TreeStore
 	store         *storage.Store
 	OnConnectHost func(host *storage.Host)
+	OnWakeHost    func(host *storage.Host)
 	OnEditHost    func(host *storage.Host)
 	OnDeleteHost  func(hostID string)
 	OnAddHost     func(parentGroupID string)
@@ -488,6 +489,66 @@ func (ht *HostTree) GetSelectedItems() []TreeSelectedItem {
 	return items
 }
 
+// SelectHost highlights and scrolls to the given host ID in the tree without stealing focus.
+// If hostID is empty or not found in the tree, the current selection is cleared.
+func (ht *HostTree) SelectHost(hostID string) {
+	if ht == nil || ht.TreeView == nil || ht.TreeStore == nil {
+		return
+	}
+	sel, err := ht.TreeView.GetSelection()
+	if err != nil || sel == nil {
+		return
+	}
+	if hostID == "" {
+		sel.UnselectAll()
+		return
+	}
+
+	var foundPathStr string
+	ht.TreeStore.ForEach(func(model *gtk.TreeModel, path *gtk.TreePath, iter *gtk.TreeIter) bool {
+		valType, err := model.GetValue(iter, ColType)
+		if err != nil || valType == nil {
+			return false
+		}
+		typeStr, err := valType.GetString()
+		if err != nil || typeStr != "host" {
+			return false
+		}
+		valID, err := model.GetValue(iter, ColID)
+		if err != nil || valID == nil {
+			return false
+		}
+		idStr, err := valID.GetString()
+		if err != nil || idStr != hostID {
+			return false
+		}
+		foundPathStr = path.String()
+		return true
+	})
+
+	if foundPathStr == "" {
+		sel.UnselectAll()
+		return
+	}
+
+	targetPath, err := gtk.TreePathNewFromString(foundPathStr)
+	if err != nil || targetPath == nil {
+		return
+	}
+	if sel.CountSelectedRows() == 1 && sel.PathIsSelected(targetPath) {
+		return
+	}
+
+	prevReloading := ht.isReloading
+	ht.isReloading = true
+	ht.TreeView.ExpandToPath(targetPath)
+	ht.isReloading = prevReloading
+
+	sel.UnselectAll()
+	sel.SelectPath(targetPath)
+	ht.TreeView.ScrollToCell(targetPath, nil, false, 0, 0)
+}
+
 func (ht *HostTree) RenameSelected() {
 	items := ht.GetSelectedItems()
 	if len(items) == 0 {
@@ -596,6 +657,16 @@ func (ht *HostTree) showContextMenu(iter *gtk.TreeIter, eventTime uint32) {
 			}
 		})
 		menu.Append(mConnect)
+
+		if strings.TrimSpace(host.WoLMAC) != "" {
+			mWake, _ := gtk.MenuItemNewWithLabel(i18n.T("⚡ Разбудить (Wake-on-LAN)", "⚡ Wake up (Wake-on-LAN)"))
+			mWake.Connect("activate", func() {
+				if ht.OnWakeHost != nil {
+					ht.OnWakeHost(host)
+				}
+			})
+			menu.Append(mWake)
+		}
 
 		// Edit item
 		mEdit, _ := gtk.MenuItemNewWithLabel(i18n.T("Свойства / Редактировать", "Properties / Edit"))

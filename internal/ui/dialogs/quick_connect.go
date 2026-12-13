@@ -88,6 +88,12 @@ func ShowQuickConnectDialog(parent *gtk.Window, onConnect func(host *storage.Hos
 	lblPass, _ := gtk.LabelNew(i18n.T("Пароль:", "Password:"))
 	lblPass.SetHAlign(gtk.ALIGN_END)
 
+	chkCF, _ := gtk.CheckButtonNewWithLabel(i18n.T("Через Cloudflare Tunnel (WSS)", "Via Cloudflare Tunnel (WSS)"))
+	chkCF.SetTooltipText(i18n.T(
+		"Подключение по HTTPS/WebSocket (порт 443) к домену Cloudflare Tunnel",
+		"Connect over HTTPS/WebSocket (port 443) to a Cloudflare Tunnel hostname",
+	))
+
 	updateProto := func() {
 		p := comboProto.GetActiveID()
 
@@ -129,7 +135,13 @@ func ShowQuickConnectDialog(parent *gtk.Window, onConnect func(host *storage.Hos
 		entryUser.SetVisible(isNet)
 		lblPass.SetVisible(isNet)
 		entryPass.SetVisible(isNet)
+		chkCF.SetVisible(isNet)
+		entryPort.SetSensitive(!(isNet && chkCF.GetActive()))
 	}
+
+	chkCF.Connect("toggled", func() {
+		updateProto()
+	})
 
 	comboProto.Connect("changed", func() {
 		updateProto()
@@ -151,6 +163,8 @@ func ShowQuickConnectDialog(parent *gtk.Window, onConnect func(host *storage.Hos
 
 	grid.Attach(lblPass, 0, 4, 1, 1)
 	grid.Attach(entryPass, 1, 4, 1, 1)
+
+	grid.Attach(chkCF, 1, 5, 1, 1)
 
 	contentArea.Add(grid)
 
@@ -214,8 +228,9 @@ func ShowQuickConnectDialog(parent *gtk.Window, onConnect func(host *storage.Hos
 			SerialDataBits: 8,
 			SerialStopBits: 1,
 			SerialParity:   "none",
-			AutoSFTP:       autoSFTP,
-			TerminalType:   "xterm-256color",
+			AutoSFTP:          autoSFTP,
+			CloudflareEnabled: (proto == storage.ProtoSSH || proto == storage.ProtoTelnet) && chkCF.GetActive(),
+			TerminalType:      "xterm-256color",
 			CreatedAt:      time.Now(),
 		}
 		if onConnect != nil {

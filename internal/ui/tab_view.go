@@ -93,6 +93,56 @@ type TerminalPane struct {
 	hoverFocusSent      bool
 	ignoreActivityUntil time.Time
 	lastScreenText      string
+	hasPendingActivity  bool
+	activityTimer       *time.Timer
+	activityGen         uint64
+}
+
+func (p *TerminalPane) cancelPendingActivity() {
+	if p == nil {
+		return
+	}
+	p.hasPendingActivity = false
+	p.activityGen++
+	if p.activityTimer != nil {
+		p.activityTimer.Stop()
+		p.activityTimer = nil
+	}
+}
+
+func (p *TerminalPane) scheduleActivitySettle(tv *TabView, settleDelay time.Duration) {
+	if p == nil || p.TabItem == nil {
+		return
+	}
+	if p.activityTimer != nil {
+		p.activityTimer.Stop()
+		p.activityTimer = nil
+	}
+	p.activityGen++
+	gen := p.activityGen
+	p.activityTimer = time.AfterFunc(settleDelay, func() {
+		glib.IdleAdd(func() {
+			if p == nil || p.TabItem == nil || p.activityGen != gen || !p.hasPendingActivity || tv.isPaneFocused(p) {
+				return
+			}
+			stillPresent := false
+			for _, existing := range p.TabItem.Panes {
+				if existing == p {
+					stillPresent = true
+					break
+				}
+			}
+			if !stillPresent {
+				return
+			}
+			p.hasPendingActivity = false
+			p.activityTimer = nil
+			if !p.HasUnreadActivity {
+				p.HasUnreadActivity = true
+				tv.UpdateTabTitle(p.TabItem)
+			}
+		})
+	})
 }
 
 // SuppressActivityFor temporarily suppresses false-positive unread activity (e.g. after focus-out \x1b[O, resize SIGWINCH, or restore)
@@ -160,8 +210,9 @@ type TabView struct {
 	OnToggleNotesRequested func()
 	OnFindRequested        func(item *TabItem)
 	OnEditHostRequested    func(host *storage.Host)
-	OnSaveLogRequested     func(sess *session.Session)
-	OnNewConnection        func()
+	OnSaveLogRequested         func(sess *session.Session)
+	OnToggleRecordingRequested func(sess *session.Session)
+	OnNewConnection            func()
 	OnNewLocalTerminal     func()
 	OnClusterAdmin         func()
 }
@@ -267,13 +318,16 @@ func (tv *TabView) getPaneTitle(p *TerminalPane) string {
 	if p == nil {
 		return "Terminal"
 	}
+	title := "Terminal"
 	if p.Session != nil && p.Session.Title != "" {
-		return p.Session.Title
+		title = p.Session.Title
+	} else if p.Session != nil && p.Session.Host != nil && p.Session.Host.Name != "" {
+		title = p.Session.Host.Name
 	}
-	if p.Session != nil && p.Session.Host != nil && p.Session.Host.Name != "" {
-		return p.Session.Host.Name
+	if p.Session != nil && p.Session.IsRecording() {
+		return "⏺ " + title
 	}
-	return "Terminal"
+	return title
 }
 
 // GetTabTitle returns the full title for a tab item (compound if multiple panes)
@@ -406,10 +460,18 @@ func NewTabView() (*TabView, error) {
 		if item == nil && int(pageNum) >= 0 && int(pageNum) < len(tv.items) {
 			item = tv.items[pageNum]
 		}
-		for _, otherItem := range tv.items {
-			if otherItem != item {
+		if tv.lastActiveSession != nil {
+			for _, otherItem := range tv.items {
+				if otherItem == item {
+					continue
+				}
 				for _, p := range otherItem.Panes {
-					p.SuppressActivityFor(450 * time.Millisecond)
+					if p.Session == tv.lastActiveSession {
+						for _, prevPane := range otherItem.Panes {
+							prevPane.SuppressActivityFor(450 * time.Millisecond)
+						}
+						break
+					}
 				}
 			}
 		}
@@ -419,6 +481,7 @@ func NewTabView() (*TabView, error) {
 				targetPane = item.Panes[0]
 			}
 			if targetPane != nil {
+				targetPane.cancelPendingActivity()
 				targetPane.HasUnreadActivity = false
 			}
 			tv.UpdateTabTitle(item)
@@ -557,12 +620,31 @@ func (tv *TabView) createPane(item *TabItem, sess *session.Session, term *vte.Te
 		// Verify visible screen text actually changed (filters out pure ANSI cursor/attribute/status redraws in idle TUIs)
 		if pane.Terminal != nil {
 			vis := strings.TrimSpace(pane.Terminal.GetVisibleCleanText())
-			if vis == pane.lastScreenText {
-				return
+			if !pane.hasPendingActivity {
+				if vis == pane.lastScreenText {
+					return
+				}
+				pane.lastScreenText = vis
+				pane.HasUnsavedChanges = true
+				pane.hasPendingActivity = true
+			} else {
+				pane.lastScreenText = vis
+				pane.HasUnsavedChanges = true
 			}
-			pane.lastScreenText = vis
+		} else {
+			pane.HasUnsavedChanges = true
+			pane.hasPendingActivity = true
 		}
-		pane.HasUnsavedChanges = true
+		if !pane.HasUnreadActivity {
+			pane.scheduleActivitySettle(tv, 2500*time.Millisecond)
+		}
+	}
+
+	term.OnBell = func() {
+		if pane == nil || pane.TabItem == nil || tv.isPaneFocused(pane) || time.Now().Before(pane.ignoreActivityUntil) {
+			return
+		}
+		pane.cancelPendingActivity()
 		if !pane.HasUnreadActivity {
 			pane.HasUnreadActivity = true
 			tv.UpdateTabTitle(pane.TabItem)
@@ -572,6 +654,7 @@ func (tv *TabView) createPane(item *TabItem, sess *session.Session, term *vte.Te
 	// Focus and click handling
 	term.Widget.Connect("button-press-event", func(_ *glib.Object, event *gdk.Event) bool {
 		btnEvent := gdk.EventButtonNewFromEvent(event)
+		curSess := pane.Session
 		wasFocused := pane.TabItem != nil && pane.TabItem.FocusedPane == pane
 		if pane.TabItem != nil {
 			if pane.TabItem.FocusedPane != nil && pane.TabItem.FocusedPane != pane {
@@ -580,15 +663,16 @@ func (tv *TabView) createPane(item *TabItem, sess *session.Session, term *vte.Te
 			pane.TabItem.FocusedPane = pane
 			tv.UpdatePaneBorders(pane.TabItem)
 		}
+		pane.cancelPendingActivity()
 		if pane.HasUnreadActivity {
 			pane.HasUnreadActivity = false
 			if pane.TabItem != nil {
 				tv.UpdateTabTitle(pane.TabItem)
 			}
 		}
-		if (!wasFocused || tv.lastActiveSession != sess) && tv.OnTabChanged != nil {
-			tv.lastActiveSession = sess
-			tv.OnTabChanged(sess)
+		if (!wasFocused || tv.lastActiveSession != curSess) && tv.OnTabChanged != nil {
+			tv.lastActiveSession = curSess
+			tv.OnTabChanged(curSess)
 		}
 		if btnEvent.Button() == gdk.BUTTON_SECONDARY {
 			tv.showTerminalContextMenu(pane, btnEvent.Time())
@@ -598,6 +682,7 @@ func (tv *TabView) createPane(item *TabItem, sess *session.Session, term *vte.Te
 	})
 
 	term.Widget.Connect("focus-in-event", func() {
+		curSess := pane.Session
 		wasFocused := pane.TabItem != nil && pane.TabItem.FocusedPane == pane
 		if pane.TabItem != nil {
 			if pane.TabItem.FocusedPane != nil && pane.TabItem.FocusedPane != pane {
@@ -606,15 +691,16 @@ func (tv *TabView) createPane(item *TabItem, sess *session.Session, term *vte.Te
 			pane.TabItem.FocusedPane = pane
 			tv.UpdatePaneBorders(pane.TabItem)
 		}
+		pane.cancelPendingActivity()
 		if pane.HasUnreadActivity {
 			pane.HasUnreadActivity = false
 			if pane.TabItem != nil {
 				tv.UpdateTabTitle(pane.TabItem)
 			}
 		}
-		if (!wasFocused || tv.lastActiveSession != sess) && tv.OnTabChanged != nil {
-			tv.lastActiveSession = sess
-			tv.OnTabChanged(sess)
+		if (!wasFocused || tv.lastActiveSession != curSess) && tv.OnTabChanged != nil {
+			tv.lastActiveSession = curSess
+			tv.OnTabChanged(curSess)
 		}
 	})
 
@@ -639,7 +725,7 @@ func (tv *TabView) createPane(item *TabItem, sess *session.Session, term *vte.Te
 	// FocusIn (\033[I) on scroll so it scrolls its chat history without stealing keyboard focus.
 	term.Widget.Connect("scroll-event", func(_ *glib.Object, _ *gdk.Event) bool {
 		if pane.TabItem != nil && pane.TabItem.FocusedPane != pane {
-			if sess != nil && sess.IsFocusTracking() {
+			if curSess := pane.Session; curSess != nil && curSess.IsFocusTracking() {
 				pane.hoverFocusSent = true
 				pane.SuppressActivityFor(450 * time.Millisecond)
 				pane.Terminal.FeedChild("\x1b[I")
@@ -652,7 +738,7 @@ func (tv *TabView) createPane(item *TabItem, sess *session.Session, term *vte.Te
 		if pane.hoverFocusSent {
 			pane.hoverFocusSent = false
 			if pane.TabItem != nil && pane.TabItem.FocusedPane != pane {
-				if sess != nil && sess.IsFocusTracking() {
+				if curSess := pane.Session; curSess != nil && curSess.IsFocusTracking() {
 					pane.SuppressActivityFor(450 * time.Millisecond)
 					pane.Terminal.FeedChild("\x1b[O")
 				}
@@ -1221,6 +1307,7 @@ func (tv *TabView) ClosePane(pane *TerminalPane) {
 		tv.CloseTab(item)
 		return
 	}
+	pane.cancelPendingActivity()
 
 	parentObj, pErr := pane.Box.GetParent()
 	if pErr != nil || parentObj == nil {
@@ -1666,6 +1753,7 @@ func (tv *TabView) CloseTab(item *TabItem) {
 
 	// Close all pane sessions
 	for _, p := range item.Panes {
+		p.cancelPendingActivity()
 		if p.Session != nil {
 			if tv.OnTabClosed != nil {
 				tv.OnTabClosed(p.Session)
@@ -1926,6 +2014,25 @@ func (tv *TabView) showTabContextMenu(item *TabItem, eventTime uint32) {
 	})
 	menu.Append(mSaveLog)
 
+	// 8b. Record session (asciinema .cast)
+	recSess := item.Session
+	if item.FocusedPane != nil && item.FocusedPane.Session != nil {
+		recSess = item.FocusedPane.Session
+	}
+	if recSess != nil {
+		recLabel := i18n.T("⏺ Начать запись сессии (asciinema .cast)", "⏺ Start session recording (asciinema .cast)")
+		if recSess.IsRecording() {
+			recLabel = i18n.T("⏹ Остановить запись (asciinema .cast)", "⏹ Stop recording (asciinema .cast)")
+		}
+		mRec, _ := gtk.MenuItemNewWithLabel(recLabel)
+		mRec.Connect("activate", func() {
+			if tv.OnToggleRecordingRequested != nil {
+				tv.OnToggleRecordingRequested(recSess)
+			}
+		})
+		menu.Append(mRec)
+	}
+
 	// 9. Edit session...
 	mEditSession, _ := gtk.MenuItemNewWithLabel(i18n.T("Редактировать сессию...", "Edit session..."))
 	mEditSession.Connect("activate", func() {
@@ -2062,6 +2169,21 @@ func (tv *TabView) showTerminalContextMenu(pane *TerminalPane, eventTime uint32)
 	})
 	menu.Append(mFind)
 
+	if pane.Session != nil {
+		recSess := pane.Session
+		recLabel := i18n.T("⏺ Начать запись сессии (asciinema .cast)", "⏺ Start session recording (asciinema .cast)")
+		if recSess.IsRecording() {
+			recLabel = i18n.T("⏹ Остановить запись (asciinema .cast)", "⏹ Stop recording (asciinema .cast)")
+		}
+		mRec, _ := gtk.MenuItemNewWithLabel(recLabel)
+		mRec.Connect("activate", func() {
+			if tv.OnToggleRecordingRequested != nil {
+				tv.OnToggleRecordingRequested(recSess)
+			}
+		})
+		menu.Append(mRec)
+	}
+
 	mClear, _ := gtk.MenuItemNewWithLabel(i18n.T("Очистить терминал", "Clear terminal"))
 	mClear.Connect("activate", func() {
 		pane.Terminal.Reset(true)
@@ -2077,16 +2199,18 @@ func (tv *TabView) UpdateSessionForTerminal(term *vte.Terminal, newSess *session
 	for _, item := range tv.items {
 		for _, pane := range item.Panes {
 			if pane.Terminal == term {
+				pane.cancelPendingActivity()
 				pane.Session = newSess
 				pane.HasUnreadActivity = false
 				if item.Session == nil || item.Panes[0] == pane {
 					item.Session = newSess
 				}
-				if item.FocusedPane == pane && tv.OnTabChanged != nil {
+				if item == tv.GetCurrentTab() && item.FocusedPane == pane && tv.OnTabChanged != nil {
+					tv.lastActiveSession = newSess
 					tv.OnTabChanged(newSess)
 				}
 				tv.UpdateTabTitle(item)
-			tv.UpdatePaneBorders(item)
+				tv.UpdatePaneBorders(item)
 				return
 			}
 		}

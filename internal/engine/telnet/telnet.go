@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/darakcheeff/pac/internal/engine/cloudflare"
 	"github.com/darakcheeff/pac/internal/engine/pty"
 	"github.com/darakcheeff/pac/internal/storage"
 	cryptoSsh "golang.org/x/crypto/ssh"
@@ -51,6 +52,17 @@ func ConnectTelnet(ctx context.Context, host *storage.Host, bridge *pty.PTYBridg
 		conn, err = jumpClient.DialContext(ctx, "tcp", targetAddr)
 		if err != nil {
 			return nil, fmt.Errorf("telnet over jump host failed: %w", err)
+		}
+	} else if host.CloudflareEnabled {
+		conn, err = cloudflare.Dial(ctx, cloudflare.Config{
+			Hostname:           host.Host,
+			AccessClientID:     host.CloudflareAccessID,
+			AccessClientSecret: host.CloudflareAccessSecret,
+			DialTimeout:        15 * time.Second,
+			KeepAliveInterval:  30 * time.Second,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("telnet over cloudflare tunnel failed: %w", err)
 		}
 	} else {
 		d := net.Dialer{Timeout: 10 * time.Second}

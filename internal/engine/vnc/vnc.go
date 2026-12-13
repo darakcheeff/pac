@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/darakcheeff/pac/internal/engine/cloudflare"
 	"github.com/darakcheeff/pac/internal/storage"
 	cryptoSsh "golang.org/x/crypto/ssh"
 )
@@ -135,6 +136,20 @@ func ConnectVNC(ctx context.Context, host *storage.Host, socketXID uint, jumpCli
 				}(conn)
 			}
 		}()
+	} else if host.CloudflareEnabled {
+		log.Printf("[VNC] Setting up Cloudflare Tunnel proxy to %s...", host.Host)
+		l, localPort, cfErr := cloudflare.StartLocalProxy(ctx, cloudflare.Config{
+			Hostname:           host.Host,
+			AccessClientID:     host.CloudflareAccessID,
+			AccessClientSecret: host.CloudflareAccessSecret,
+		})
+		if cfErr != nil {
+			return nil, fmt.Errorf("failed to create local Cloudflare proxy for VNC: %w", cfErr)
+		}
+		tunnel = l
+		targetHost = "127.0.0.1"
+		targetPort = localPort
+		log.Printf("[VNC] Local Cloudflare proxy established on 127.0.0.1:%d -> %s", targetPort, host.Host)
 	}
 
 	args, stdinPass, err := BuildVNCArgs(binPath, host, targetHost, targetPort, socketXID)

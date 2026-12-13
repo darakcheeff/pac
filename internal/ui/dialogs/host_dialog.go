@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/darakcheeff/pac/internal/i18n"
@@ -560,8 +561,76 @@ func ShowHostEditorDialog(parent *gtk.Window, store *storage.Store, host *storag
 	fwdContainer.PackStart(fwdBtnBox, false, false, 0)
 	gridJump.Attach(fwdContainer, 0, 6, 3, 1)
 
+	// Wake-on-LAN section
+	sepWoL, _ := gtk.SeparatorNew(gtk.ORIENTATION_HORIZONTAL)
+	gridJump.Attach(sepWoL, 0, 7, 3, 1)
+
+	chkWoL, _ := gtk.CheckButtonNewWithLabel(i18n.T("Автоматически отправлять Wake-on-LAN перед подключением", "Automatically send Wake-on-LAN before connecting"))
+	chkWoL.SetActive(host.WoLEnabled)
+	gridJump.Attach(chkWoL, 0, 8, 3, 1)
+
+	lblWoLMAC, _ := gtk.LabelNew(i18n.T("MAC-адрес (WoL):", "MAC Address (WoL):"))
+	lblWoLMAC.SetHAlign(gtk.ALIGN_END)
+	entryWoLMAC, _ := gtk.EntryNew()
+	entryWoLMAC.SetPlaceholderText("AA:BB:CC:DD:EE:FF")
+	entryWoLMAC.SetText(host.WoLMAC)
+	gridJump.Attach(lblWoLMAC, 0, 9, 1, 1)
+	gridJump.Attach(entryWoLMAC, 1, 9, 2, 1)
+
+	lblWoLBroadcast, _ := gtk.LabelNew(i18n.T("Broadcast-адрес:", "Broadcast Address:"))
+	lblWoLBroadcast.SetHAlign(gtk.ALIGN_END)
+	entryWoLBroadcast, _ := gtk.EntryNew()
+	if host.WoLBroadcast == "" {
+		entryWoLBroadcast.SetText("255.255.255.255")
+	} else {
+		entryWoLBroadcast.SetText(host.WoLBroadcast)
+	}
+	gridJump.Attach(lblWoLBroadcast, 0, 10, 1, 1)
+	gridJump.Attach(entryWoLBroadcast, 1, 10, 2, 1)
+
+	lblWoLDelay, _ := gtk.LabelNew(i18n.T("Ожидание после WoL (сек):", "Wait after WoL (sec):"))
+	lblWoLDelay.SetHAlign(gtk.ALIGN_END)
+	spinWoLDelay, _ := gtk.SpinButtonNewWithRange(0, 120, 1)
+	spinWoLDelay.SetValue(float64(host.WoLDelay))
+	gridJump.Attach(lblWoLDelay, 0, 11, 1, 1)
+	gridJump.Attach(spinWoLDelay, 1, 11, 1, 1)
+
+	// Cloudflare Tunnel (WebSocket) section
+	sepCF, _ := gtk.SeparatorNew(gtk.ORIENTATION_HORIZONTAL)
+	gridJump.Attach(sepCF, 0, 12, 3, 1)
+
+	chkCF, _ := gtk.CheckButtonNewWithLabel(i18n.T("Подключаться через Cloudflare Tunnel (WebSocket)", "Connect via Cloudflare Tunnel (WebSocket)"))
+	chkCF.SetActive(host.CloudflareEnabled)
+	chkCF.SetTooltipText(i18n.T(
+		"Туннелирует соединение по HTTPS/WSS (порт 443) к хосту, опубликованному через Cloudflare Tunnel",
+		"Tunnels the connection over HTTPS/WSS (port 443) to a hostname published via Cloudflare Tunnel",
+	))
+	gridJump.Attach(chkCF, 0, 13, 3, 1)
+
+	lblCFID, _ := gtk.LabelNew(i18n.T("CF-Access-Client-Id (опц.):", "CF-Access-Client-Id (opt.):"))
+	lblCFID.SetHAlign(gtk.ALIGN_END)
+	entryCFID, _ := gtk.EntryNew()
+	entryCFID.SetPlaceholderText(i18n.T("Оставьте пустым, если Access не включён", "Leave empty if Access is not enabled"))
+	entryCFID.SetText(host.CloudflareAccessID)
+	gridJump.Attach(lblCFID, 0, 14, 1, 1)
+	gridJump.Attach(entryCFID, 1, 14, 2, 1)
+
+	lblCFSecret, _ := gtk.LabelNew(i18n.T("CF-Access-Client-Secret (опц.):", "CF-Access-Client-Secret (opt.):"))
+	lblCFSecret.SetHAlign(gtk.ALIGN_END)
+	entryCFSecret, _ := gtk.EntryNew()
+	entryCFSecret.SetVisibility(false)
+	entryCFSecret.SetPlaceholderText(i18n.T("Оставьте пустым, если Access не включён", "Leave empty if Access is not enabled"))
+	entryCFSecret.SetText(host.CloudflareAccessSecret)
+	gridJump.Attach(lblCFSecret, 0, 15, 1, 1)
+	gridJump.Attach(entryCFSecret, 1, 15, 2, 1)
+
+	scrollJump, _ := gtk.ScrolledWindowNew(nil, nil)
+	scrollJump.SetPolicy(gtk.POLICY_NEVER, gtk.POLICY_AUTOMATIC)
+	scrollJump.SetShadowType(gtk.SHADOW_NONE)
+	scrollJump.Add(gridJump)
+
 	tabJumpLabel := createTabLabel(i18n.T("Туннелирование и сеть", "Tunnels & Network"))
-	notebook.AppendPage(gridJump, tabJumpLabel)
+	notebook.AppendPage(scrollJump, tabJumpLabel)
 
 	// --- Tab: RDP Settings ---
 	gridRDP, _ := gtk.GridNew()
@@ -971,7 +1040,9 @@ func ShowHostEditorDialog(parent *gtk.Window, store *storage.Store, host *storag
 
 		// Tunnels and Jump tab visibility (SSH, Telnet, RDP & VNC)
 		hasJump := proto == "ssh" || proto == "telnet" || proto == "rdp" || proto == "vnc"
+		scrollJump.SetVisible(hasJump)
 		gridJump.SetVisible(hasJump)
+		tabJumpLabel.SetVisible(hasJump)
 		isSSH := proto == "ssh"
 		lblSelectJump.SetVisible(hasJump)
 		comboJumpHosts.SetVisible(hasJump)
@@ -982,6 +1053,21 @@ func ShowHostEditorDialog(parent *gtk.Window, store *storage.Store, host *storag
 		sepFwd.SetVisible(isSSH)
 		lblFwdHeader.SetVisible(isSSH)
 		fwdContainer.SetVisible(isSSH)
+		sepWoL.SetVisible(hasJump)
+		chkWoL.SetVisible(hasJump)
+		lblWoLMAC.SetVisible(hasJump)
+		entryWoLMAC.SetVisible(hasJump)
+		lblWoLBroadcast.SetVisible(hasJump)
+		entryWoLBroadcast.SetVisible(hasJump)
+		lblWoLDelay.SetVisible(hasJump)
+		spinWoLDelay.SetVisible(hasJump)
+		sepCF.SetVisible(hasJump)
+		chkCF.SetVisible(hasJump)
+		showCFAuth := hasJump && chkCF.GetActive()
+		lblCFID.SetVisible(showCFAuth)
+		entryCFID.SetVisible(showCFAuth)
+		lblCFSecret.SetVisible(showCFAuth)
+		entryCFSecret.SetVisible(showCFAuth)
 
 		// Dynamic authentication fields on "Основное"
 		if proto == "rdp" || proto == "vnc" {
@@ -1058,6 +1144,10 @@ func ShowHostEditorDialog(parent *gtk.Window, store *storage.Store, host *storag
 	})
 
 	comboAuthM.Connect("changed", func() {
+		updateProtocolVisibility()
+	})
+
+	chkCF.Connect("toggled", func() {
 		updateProtocolVisibility()
 	})
 
@@ -1156,6 +1246,20 @@ func ShowHostEditorDialog(parent *gtk.Window, store *storage.Store, host *storag
 		host.X11Forwarding = chkX11.GetActive()
 		host.AutoSFTP = chkSFTP.GetActive()
 		host.SSHKeepAliveInterval = int(spinKeepAlive.GetValue())
+		host.WoLEnabled = chkWoL.GetActive()
+		wolMAC, _ := entryWoLMAC.GetText()
+		host.WoLMAC = strings.TrimSpace(wolMAC)
+		wolBcast, _ := entryWoLBroadcast.GetText()
+		host.WoLBroadcast = strings.TrimSpace(wolBcast)
+		if host.WoLBroadcast == "" {
+			host.WoLBroadcast = "255.255.255.255"
+		}
+		host.WoLDelay = int(spinWoLDelay.GetValue())
+		host.CloudflareEnabled = chkCF.GetActive()
+		cfID, _ := entryCFID.GetText()
+		host.CloudflareAccessID = strings.TrimSpace(cfID)
+		cfSecret, _ := entryCFSecret.GetText()
+		host.CloudflareAccessSecret = strings.TrimSpace(cfSecret)
 		host.TerminalType = comboTermType.GetActiveID()
 		host.FontName = fontBtn.GetFont()
 		host.ColorScheme = comboScheme.GetActiveID()

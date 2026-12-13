@@ -51,6 +51,7 @@ func (w *StreamSplitter) Write(p []byte) (n int, err error) {
 		w.tracker.FeedBytes(p)
 	}
 	if w.sess != nil {
+		w.sess.writeRecording(p)
 		if bytes.Contains(p, []byte("\x1b[?1004h")) {
 			w.sess.SetFocusTracking(true)
 		} else if bytes.Contains(p, []byte("\x1b[?1004l")) {
@@ -93,6 +94,10 @@ type Session struct {
 	focusTracking bool
 	focusMu       sync.RWMutex
 
+	// Optional asciinema v2 (.cast) session recorder
+	recorder   *AsciinemaRecorder
+	recorderMu sync.Mutex
+
 	lastRows  int
 	lastCols  int
 	ctx       context.Context
@@ -120,6 +125,37 @@ func (s *Session) IsFocusTracking() bool {
 	s.focusMu.RLock()
 	defer s.focusMu.RUnlock()
 	return s.focusTracking
+}
+
+// GetSFTPClient returns the active, open SFTP client or nil if closed/unavailable.
+func (s *Session) GetSFTPClient() *sftp.Client {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.SFTPClient == nil || s.SFTPClient.IsClosed() {
+		return nil
+	}
+	return s.SFTPClient
+}
+
+// SetOnSFTPReady registers the callback invoked when SFTP becomes ready.
+// If the SFTP client is already open, invokes cb immediately outside s.mu.
+func (s *Session) SetOnSFTPReady(cb func(*sftp.Client)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.OnSFTPReady = cb
+	var readyClient *sftp.Client
+	if !s.closed && s.SFTPClient != nil && !s.SFTPClient.IsClosed() {
+		readyClient = s.SFTPClient
+	}
+	s.mu.Unlock()
+	if readyClient != nil && cb != nil {
+		cb(readyClient)
+	}
 }
 
 // StartSession connects to host and attaches PTY and logging
@@ -327,6 +363,70 @@ func (s *Session) Resize(rows, cols int) {
 	if s.LocalSession != nil {
 		s.LocalSession.Resize(rows, cols)
 	}
+	s.recorderMu.Lock()
+	rec := s.recorder
+	s.recorderMu.Unlock()
+	if rec != nil {
+		rec.WriteResize(cols, rows)
+	}
+}
+
+// StartRecording starts recording terminal output into an asciinema v2 (.cast) file.
+func (s *Session) StartRecording(dir string, cols, rows int) (string, error) {
+	if s == nil {
+		return "", fmt.Errorf("session is nil")
+	}
+	s.recorderMu.Lock()
+	defer s.recorderMu.Unlock()
+	if s.recorder != nil {
+		return s.recorder.FilePath(), nil
+	}
+	title := s.Title
+	if title == "" && s.Host != nil {
+		title = s.Host.Name
+	}
+	rec, err := StartAsciinemaRecorder(dir, title, cols, rows)
+	if err != nil {
+		return "", err
+	}
+	s.recorder = rec
+	return rec.FilePath(), nil
+}
+
+// StopRecording stops the active asciinema recording and returns the saved file path.
+func (s *Session) StopRecording() (string, error) {
+	if s == nil {
+		return "", nil
+	}
+	s.recorderMu.Lock()
+	rec := s.recorder
+	s.recorder = nil
+	s.recorderMu.Unlock()
+	if rec == nil {
+		return "", nil
+	}
+	path := rec.FilePath()
+	err := rec.Close()
+	return path, err
+}
+
+// IsRecording reports whether asciinema session recording is currently active.
+func (s *Session) IsRecording() bool {
+	if s == nil {
+		return false
+	}
+	s.recorderMu.Lock()
+	defer s.recorderMu.Unlock()
+	return s.recorder != nil
+}
+
+func (s *Session) writeRecording(p []byte) {
+	s.recorderMu.Lock()
+	rec := s.recorder
+	s.recorderMu.Unlock()
+	if rec != nil {
+		rec.WriteOutput(p)
+	}
 }
 
 func (s *Session) appendScrollback(data []byte) {
@@ -378,6 +478,8 @@ func (s *Session) Close() error {
 	cancel := s.cancel
 	logger := s.Logger
 	sftpClient := s.SFTPClient
+	s.SFTPClient = nil
+	s.OnSFTPReady = nil
 	sshSession := s.SSHSession
 	telnetSession := s.TelnetSession
 	serialSession := s.SerialSession
@@ -392,6 +494,13 @@ func (s *Session) Close() error {
 	}
 	if logger != nil {
 		_ = logger.Close()
+	}
+	s.recorderMu.Lock()
+	rec := s.recorder
+	s.recorder = nil
+	s.recorderMu.Unlock()
+	if rec != nil {
+		_ = rec.Close()
 	}
 	if sftpClient != nil {
 		_ = sftpClient.Close()
