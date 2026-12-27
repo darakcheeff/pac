@@ -676,9 +676,18 @@ func goOnVteKeyPress(widget *C.GtkWidget, keyval C.guint) C.int {
 		if keyval == C.GDK_KEY_Return || keyval == C.GDK_KEY_KP_Enter {
 			t.mu.Lock()
 			handler := t.OnReconnect
+			t.isDisconnected = false
+			t.OnReconnect = nil
+			w := t.vteWidget
 			t.mu.Unlock()
+			if w != nil {
+				C.vte_set_disconnected_flag(w, C.FALSE)
+			}
 			if handler != nil {
-				go handler()
+				// Must execute on the GTK main thread; reconnectFunc calls VTE/GTK APIs directly.
+				glib.IdleAdd(func() {
+					handler()
+				})
 			}
 		}
 		return 1

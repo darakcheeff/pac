@@ -13,6 +13,7 @@ import (
 	"github.com/darakcheeff/pac/internal/instance"
 	"github.com/darakcheeff/pac/internal/storage"
 	"github.com/darakcheeff/pac/internal/ui"
+	"github.com/darakcheeff/pac/internal/worker"
 	"github.com/gotk3/gotk3/glib"
 	"github.com/gotk3/gotk3/gtk"
 )
@@ -30,7 +31,26 @@ func main() {
 
 	dbPath := flag.String("db", "", "Path to SQLite database file")
 	connectTarget := flag.String("connect", "", "Host name or ID to connect to on startup")
+	workerMode := flag.String("worker", "", "Internal isolated worker mode (session)")
 	flag.Parse()
+
+	if *workerMode == "session" {
+		// Child process runs pure Go session driver without GTK/X11/single-instance lock.
+		ptySlave := os.NewFile(3, "pty-slave")
+		if err := worker.RunSessionWorker(os.Stdin, os.Stdout, ptySlave); err != nil {
+			log.Printf("[WORKER] session worker exited with error: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *workerMode == "sftp" {
+		// Child process runs isolated SFTP/filesystem operations without GTK/X11.
+		if err := worker.RunSFTPWorker(os.Stdin, os.Stdout); err != nil {
+			log.Printf("[WORKER] sftp worker exited with error: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if *pickFile {
 		ui.RunFilePickerStandalone(*pickAction, *pickTitle, *pickFolder, *pickSaveName, *pickMultiple)

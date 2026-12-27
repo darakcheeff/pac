@@ -81,6 +81,7 @@ type Session struct {
 	LocalSession  *local.LocalSession
 	RDPSession    *rdp.RDPSession
 	VNCSession    *vnc.VNCSession
+	Worker        WorkerHandle
 
 	OnExit func(err error)
 	OnDirectoryChanged func(path string)
@@ -95,8 +96,10 @@ type Session struct {
 	focusMu       sync.RWMutex
 
 	// Optional asciinema v2 (.cast) session recorder
-	recorder   *AsciinemaRecorder
-	recorderMu sync.Mutex
+	recorder         *AsciinemaRecorder
+	workerRecording  bool
+	workerRecordPath string
+	recorderMu       sync.Mutex
 
 	lastRows  int
 	lastCols  int
@@ -155,6 +158,28 @@ func (s *Session) SetOnSFTPReady(cb func(*sftp.Client)) {
 	s.mu.Unlock()
 	if readyClient != nil && cb != nil {
 		cb(readyClient)
+	}
+}
+
+// AttachSFTPClient stores an initialized SFTP client and invokes OnSFTPReady outside s.mu.
+func (s *Session) AttachSFTPClient(cl *sftp.Client) {
+	if s == nil || cl == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = cl.Close()
+		return
+	}
+	s.SFTPClient = cl
+	if s.Tracker != nil {
+		s.Tracker.SetHomeDir(cl.CurrentDir())
+	}
+	cb := s.OnSFTPReady
+	s.mu.Unlock()
+	if cb != nil {
+		cb(cl)
 	}
 }
 
@@ -355,6 +380,10 @@ func (s *Session) Resize(rows, cols int) {
 	if s.PTY != nil {
 		_ = s.PTY.SetSize(pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
 	}
+	if s.Worker != nil {
+		_ = s.Worker.Resize(rows, cols)
+		return
+	}
 	if s.SSHSession != nil {
 		go func(r, c int) {
 			_ = s.SSHSession.WindowChange(r, c)
@@ -375,6 +404,16 @@ func (s *Session) Resize(rows, cols int) {
 func (s *Session) StartRecording(dir string, cols, rows int) (string, error) {
 	if s == nil {
 		return "", fmt.Errorf("session is nil")
+	}
+	if s.Worker != nil {
+		if err := s.Worker.StartRecording(dir, cols, rows); err != nil {
+			return "", err
+		}
+		s.recorderMu.Lock()
+		s.workerRecording = true
+		p := s.workerRecordPath
+		s.recorderMu.Unlock()
+		return p, nil
 	}
 	s.recorderMu.Lock()
 	defer s.recorderMu.Unlock()
@@ -398,6 +437,14 @@ func (s *Session) StopRecording() (string, error) {
 	if s == nil {
 		return "", nil
 	}
+	if s.Worker != nil {
+		err := s.Worker.StopRecording()
+		s.recorderMu.Lock()
+		s.workerRecording = false
+		p := s.workerRecordPath
+		s.recorderMu.Unlock()
+		return p, err
+	}
 	s.recorderMu.Lock()
 	rec := s.recorder
 	s.recorder = nil
@@ -417,7 +464,7 @@ func (s *Session) IsRecording() bool {
 	}
 	s.recorderMu.Lock()
 	defer s.recorderMu.Unlock()
-	return s.recorder != nil
+	return s.recorder != nil || s.workerRecording
 }
 
 func (s *Session) writeRecording(p []byte) {
@@ -486,6 +533,7 @@ func (s *Session) Close() error {
 	localSession := s.LocalSession
 	rdpSession := s.RDPSession
 	vncSession := s.VNCSession
+	workerHandle := s.Worker
 	ptyBridge := s.PTY
 	s.mu.Unlock()
 
@@ -494,6 +542,9 @@ func (s *Session) Close() error {
 	}
 	if logger != nil {
 		_ = logger.Close()
+	}
+	if workerHandle != nil {
+		_ = workerHandle.Close()
 	}
 	s.recorderMu.Lock()
 	rec := s.recorder
@@ -529,7 +580,11 @@ func (s *Session) Close() error {
 	return nil
 }
 
+// NotifyDirectory updates the tracked working directory.
 func (s *Session) NotifyDirectory(path string) {
+	if s.Worker != nil {
+		_ = s.Worker.NotifyDirectory(path)
+	}
 	if s.Tracker != nil {
 		s.Tracker.NotifyPath(path)
 	}
@@ -537,6 +592,9 @@ func (s *Session) NotifyDirectory(path string) {
 
 // SetSerialBaudRate dynamically changes baud rate of an active serial session
 func (s *Session) SetSerialBaudRate(newBaud int) error {
+	if s.Worker != nil {
+		return s.Worker.SetSerialBaudRate(newBaud)
+	}
 	s.mu.Lock()
 	serialSess := s.SerialSession
 	s.mu.Unlock()

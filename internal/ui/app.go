@@ -32,6 +32,7 @@ import (
 	"github.com/darakcheeff/pac/internal/storage"
 	"github.com/darakcheeff/pac/internal/ui/dialogs"
 	"github.com/darakcheeff/pac/internal/ui/vte"
+	"github.com/darakcheeff/pac/internal/worker"
 	"github.com/gotk3/gotk3/glib"
 	"github.com/gotk3/gotk3/gdk"
 	"github.com/gotk3/gotk3/gtk"
@@ -42,7 +43,7 @@ import (
 var appIconBytes []byte
 
 // AppVersion represents the current application release/build version
-const AppVersion = "v1.1.5"
+const AppVersion = "v1.1.6"
 
 // AppWindow represents the primary application window
 type AppWindow struct {
@@ -1345,8 +1346,9 @@ func (app *AppWindow) handleSplit(sess *session.Session, vertical bool) {
 	}
 
 	bridge := pty.FromSlave(slaveFile)
+	initRows, initCols := term.GetRowCount(), term.GetColumnCount()
 	go func() {
-		newSess, err := session.StartSessionWithBridge(context.Background(), targetHost, tab.Session.Title, app.settings.DefaultLogsDir, bridge, nil)
+		newSess, err := worker.StartWorkerSession(context.Background(), targetHost, tab.Session.Title, app.settings.DefaultLogsDir, bridge, nil, initRows, initCols)
 		glib.IdleAdd(func() {
 			if err != nil {
 				app.SetStatus(i18n.T("Ошибка создания сплита: ", "Error creating split: ") + err.Error())
@@ -1431,6 +1433,7 @@ func (app *AppWindow) ConnectToHost(host *storage.Host) {
 	}
 
 	bridge := pty.FromSlave(slaveFile)
+	initRows, initCols := term.GetRowCount(), term.GetColumnCount()
 
 	go func() {
 		app.sendWakeOnLANIfEnabled(host)
@@ -1440,7 +1443,7 @@ func (app *AppWindow) ConnectToHost(host *storage.Host) {
 			jumpClient = app.resolveJumpClient(host)
 		}
 
-		sess, err := session.StartSessionWithBridge(context.Background(), host, host.Name, app.settings.DefaultLogsDir, bridge, jumpClient)
+		sess, err := worker.StartWorkerSession(context.Background(), host, host.Name, app.settings.DefaultLogsDir, bridge, jumpClient, initRows, initCols)
 		glib.IdleAdd(func() {
 			if err != nil {
 				errMsg := err.Error()
@@ -1828,10 +1831,11 @@ func (app *AppWindow) RestoreSavedSessions() {
 			hostCopy.Notes = savedState.WorkingDir
 		}
 
+		initRows, initCols := term.GetRowCount(), term.GetColumnCount()
 		go func() {
 			log.Printf("[RESTORE] Starting session %q: host_id=%q proto=%s host=%q port=%d user=%q key=%q",
 				savedState.Title, hostCopy.ID, hostCopy.Protocol, hostCopy.Host, hostCopy.Port, hostCopy.Username, hostCopy.KeyPath)
-			sess, err := session.StartSessionWithBridge(context.Background(), hostCopy, savedState.Title, app.settings.DefaultLogsDir, bridge, nil)
+			sess, err := worker.StartWorkerSession(context.Background(), hostCopy, savedState.Title, app.settings.DefaultLogsDir, bridge, nil, initRows, initCols)
 			glib.IdleAdd(func() {
 				if err != nil {
 					log.Printf("[RESTORE] Failed to start session for %s: %v", savedState.Title, err)
@@ -2007,8 +2011,9 @@ func (app *AppWindow) restoreSplitPane(tabItem *TabItem, st storage.SavedSession
 		hCopy.Notes = st.WorkingDir
 	}
 
+	initRows, initCols := term.GetRowCount(), term.GetColumnCount()
 	go func() {
-		sess, err := session.StartSessionWithBridge(context.Background(), &hCopy, st.Title, app.settings.DefaultLogsDir, bridge, nil)
+		sess, err := worker.StartWorkerSession(context.Background(), &hCopy, st.Title, app.settings.DefaultLogsDir, bridge, nil, initRows, initCols)
 		glib.IdleAdd(func() {
 			defer func() {
 				if onDone != nil {
@@ -2420,6 +2425,7 @@ func (app *AppWindow) setSessionDisconnected(sess *session.Session, term *vte.Te
 		}
 
 		bridge := pty.FromSlave(slaveFile)
+		initRows, initCols := term.GetRowCount(), term.GetColumnCount()
 		oldSessID := ""
 		if sess != nil {
 			oldSessID = sess.ID
@@ -2433,7 +2439,7 @@ func (app *AppWindow) setSessionDisconnected(sess *session.Session, term *vte.Te
 				app.SFTPPanel.RemoveSession(oldSessID)
 			}
 			jumpClient := app.resolveJumpClient(host)
-			newSess, err := session.StartSessionWithBridge(context.Background(), host, tabTitle, app.settings.DefaultLogsDir, bridge, jumpClient)
+			newSess, err := worker.StartWorkerSession(context.Background(), host, tabTitle, app.settings.DefaultLogsDir, bridge, jumpClient, initRows, initCols)
 			glib.IdleAdd(func() {
 				if err != nil {
 					term.FeedText("\r\n\x1b[1;31m" + i18n.T("Ошибка подключения: ", "Connection error: ") + err.Error() + "\x1b[0m\r\n")
