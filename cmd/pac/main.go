@@ -70,6 +70,16 @@ func main() {
 
 	gtk.Init(nil)
 
+	// Marshal all gotk3 GObject finalizers (g_object_unref) onto the GTK main thread.
+	// By default gotk3 runs g_object_unref on Go's GC finalizer thread, which races
+	// with gtk_main() and causes SIGSEGV (addr=0x28) or glibc heap corruption.
+	glib.FinalizerStrategy = func(f glib.Finalizer) {
+		glib.IdleAdd(func() bool {
+			f()
+			return false
+		})
+	}
+
 	store, err := storage.NewStore(*dbPath)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)

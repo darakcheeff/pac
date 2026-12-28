@@ -43,7 +43,7 @@ import (
 var appIconBytes []byte
 
 // AppVersion represents the current application release/build version
-const AppVersion = "v1.1.6"
+const AppVersion = "v1.1.7"
 
 // AppWindow represents the primary application window
 type AppWindow struct {
