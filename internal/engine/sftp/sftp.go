@@ -137,6 +137,13 @@ func (c *Client) StartKeepAlive(interval time.Duration) {
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		kaTimeout := 10 * time.Second
+		if interval < kaTimeout {
+			kaTimeout = interval
+		}
+		if kaTimeout < 5*time.Second {
+			kaTimeout = 5 * time.Second
+		}
 		for {
 			select {
 			case <-stopCh:
@@ -145,12 +152,39 @@ func (c *Client) StartKeepAlive(interval time.Duration) {
 				c.mu.RLock()
 				closed := c.closed
 				sshCl := c.sshClient
+				sftpCl := c.sftpClient
 				c.mu.RUnlock()
 				if closed {
 					return
 				}
 				if sshCl != nil {
-					_, _, _ = sshCl.SendRequest("keepalive@openssh.com", true, nil)
+					errCh := make(chan error, 1)
+					go func(cl *ssh.Client) {
+						_, _, err := cl.SendRequest("keepalive@openssh.com", true, nil)
+						errCh <- err
+					}(sshCl)
+
+					timer := time.NewTimer(kaTimeout)
+					select {
+					case <-stopCh:
+						timer.Stop()
+						return
+					case err := <-errCh:
+						timer.Stop()
+						if err != nil {
+							log.Printf("[SFTP] Keepalive failed, dropping dead handle: %v", err)
+							if sftpCl != nil {
+								_ = sftpCl.Close()
+							}
+							_ = sshCl.Close()
+						}
+					case <-timer.C:
+						log.Printf("[SFTP] Keepalive timed out after %v, dropping dead handle", kaTimeout)
+						if sftpCl != nil {
+							_ = sftpCl.Close()
+						}
+						_ = sshCl.Close()
+					}
 				}
 			}
 		}
@@ -250,7 +284,38 @@ func (c *Client) reconnect(failedClient *sftp.Client) (*sftp.Client, error) {
 	return newSFTP, nil
 }
 
+func (c *Client) runOpWithTimeout(sc *sftp.Client, timeout time.Duration, op func(*sftp.Client) error) error {
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- op(sc)
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-timer.C:
+		// Force-close dead underlying handles asynchronously so blocked RPC unwinds
+		c.mu.RLock()
+		sshCl := c.sshClient
+		c.mu.RUnlock()
+		go func(sftpC *sftp.Client, sshC *ssh.Client) {
+			if sftpC != nil {
+				_ = sftpC.Close()
+			}
+			if sshC != nil {
+				_ = sshC.Close()
+			}
+		}(sc, sshCl)
+		return fmt.Errorf("sftp operation timed out after %v", timeout)
+	}
+}
+
 func (c *Client) withReconnect(op func(*sftp.Client) error) error {
+	const opTimeout = 12 * time.Second
+
 	sc, err := c.getRemoteClient()
 	if err != nil {
 		if !isConnectionLostErr(err) {
@@ -260,16 +325,16 @@ func (c *Client) withReconnect(op func(*sftp.Client) error) error {
 		if recErr != nil {
 			return err
 		}
-		return op(sc)
+		return c.runOpWithTimeout(sc, opTimeout, op)
 	}
 
-	err = op(sc)
+	err = c.runOpWithTimeout(sc, opTimeout, op)
 	if err != nil && isConnectionLostErr(err) {
 		newSC, recErr := c.reconnect(sc)
 		if recErr != nil {
 			return err
 		}
-		return op(newSC)
+		return c.runOpWithTimeout(newSC, opTimeout, op)
 	}
 	return err
 }

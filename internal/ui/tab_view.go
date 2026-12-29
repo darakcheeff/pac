@@ -206,6 +206,7 @@ type TabView struct {
 	OnTabReordered         func()
 	OnSplitRequested       func(sess *session.Session, vertical bool)
 	OnDuplicateRequested   func(sess *session.Session)
+	OnDisconnectRequested  func(sess *session.Session, term *vte.Terminal)
 	OnReconnectRequested   func(sess *session.Session)
 	OnToggleNotesRequested func()
 	OnFindRequested        func(item *TabItem)
@@ -1366,7 +1367,10 @@ func (tv *TabView) ClosePane(pane *TerminalPane) {
 	tv.UpdatePaneBorders(item)
 
 	if pane.Session != nil {
-		_ = pane.Session.Close()
+		s := pane.Session
+		go func() {
+			_ = s.Close()
+		}()
 	}
 	if pane.Terminal != nil {
 		pane.Terminal.Destroy()
@@ -1755,10 +1759,13 @@ func (tv *TabView) CloseTab(item *TabItem) {
 	for _, p := range item.Panes {
 		p.cancelPendingActivity()
 		if p.Session != nil {
+			s := p.Session
 			if tv.OnTabClosed != nil {
-				tv.OnTabClosed(p.Session)
+				tv.OnTabClosed(s)
 			}
-			_ = p.Session.Close()
+			go func() {
+				_ = s.Close()
+			}()
 		}
 		if p.Terminal != nil {
 			p.Terminal.Destroy()
@@ -2070,8 +2077,25 @@ func (tv *TabView) showTabContextMenu(item *TabItem, eventTime uint32) {
 	// 13. Disconnect session
 	mDisconnect, _ := gtk.MenuItemNewWithLabel(i18n.T("Отключить сессию", "Disconnect session"))
 	mDisconnect.Connect("activate", func() {
-		if item.Session != nil {
-			_ = item.Session.Close()
+		targetSess := item.Session
+		var targetTerm *vte.Terminal
+		if item.FocusedPane != nil {
+			if item.FocusedPane.Session != nil {
+				targetSess = item.FocusedPane.Session
+			}
+			targetTerm = item.FocusedPane.Terminal
+		} else if len(item.Panes) > 0 {
+			targetTerm = item.Panes[0].Terminal
+		}
+		if targetSess != nil {
+			if tv.OnDisconnectRequested != nil && targetTerm != nil {
+				tv.OnDisconnectRequested(targetSess, targetTerm)
+			} else {
+				s := targetSess
+				go func() {
+					_ = s.Close()
+				}()
+			}
 		}
 	})
 	menu.Append(mDisconnect)

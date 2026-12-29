@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/darakcheeff/pac/internal/i18n"
 	"github.com/darakcheeff/pac/internal/session"
@@ -194,7 +195,17 @@ func ShowGlobalSearchDialog(parent *gtk.Window, manager *session.Manager, onSele
 
 	contentArea.Add(box)
 
+	var searchGen uint64
+	var cancelPrev context.CancelFunc
+	var dialogClosed int32
+
 	performSearch := func() {
+		if cancelPrev != nil {
+			cancelPrev()
+			cancelPrev = nil
+		}
+		gen := atomic.AddUint64(&searchGen, 1)
+
 		query, _ := entry.GetText()
 		listStore.Clear()
 		if query == "" {
@@ -202,15 +213,31 @@ func ShowGlobalSearchDialog(parent *gtk.Window, manager *session.Manager, onSele
 			return
 		}
 
-		matches := manager.GlobalSearch(context.Background(), query, caseCheck.GetActive())
-		for _, m := range matches {
-			iter := listStore.Append()
-			_ = listStore.SetValue(iter, 0, m.SessionID)
-			_ = listStore.SetValue(iter, 1, m.HostName)
-			_ = listStore.SetValue(iter, 2, m.LineNumber)
-			_ = listStore.SetValue(iter, 3, m.LineText)
-		}
-		statusLabel.SetText(i18n.Tf("Найдено совпадений: %d", "Matches found: %d", len(matches)))
+		caseSens := caseCheck.GetActive()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancelPrev = cancel
+		statusLabel.SetText(i18n.T("Поиск...", "Searching..."))
+
+		go func() {
+			matches := manager.GlobalSearch(ctx, query, caseSens)
+			if ctx.Err() != nil {
+				return
+			}
+			glib.IdleAdd(func() {
+				if atomic.LoadInt32(&dialogClosed) != 0 || atomic.LoadUint64(&searchGen) != gen {
+					return
+				}
+				listStore.Clear()
+				for _, m := range matches {
+					iter := listStore.Append()
+					_ = listStore.SetValue(iter, 0, m.SessionID)
+					_ = listStore.SetValue(iter, 1, m.HostName)
+					_ = listStore.SetValue(iter, 2, m.LineNumber)
+					_ = listStore.SetValue(iter, 3, m.LineText)
+				}
+				statusLabel.SetText(i18n.Tf("Найдено совпадений: %d", "Matches found: %d", len(matches)))
+			})
+		}()
 	}
 
 	entry.Connect("search-changed", func() {
@@ -235,6 +262,10 @@ func ShowGlobalSearchDialog(parent *gtk.Window, manager *session.Manager, onSele
 
 	_, _ = dlg.AddButton(i18n.T("Закрыть", "Close"), gtk.RESPONSE_CLOSE)
 	dlg.Connect("response", func(_ *gtk.Dialog, responseId gtk.ResponseType) {
+		atomic.StoreInt32(&dialogClosed, 1)
+		if cancelPrev != nil {
+			cancelPrev()
+		}
 		dlg.Destroy()
 	})
 

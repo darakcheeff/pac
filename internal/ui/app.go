@@ -43,7 +43,7 @@ import (
 var appIconBytes []byte
 
 // AppVersion represents the current application release/build version
-const AppVersion = "v1.1.7"
+const AppVersion = "v1.1.8"
 
 // AppWindow represents the primary application window
 type AppWindow struct {
@@ -1135,6 +1135,24 @@ func (app *AppWindow) setupSignals() {
 		}
 	}
 
+	app.TabView.OnDisconnectRequested = func(sess *session.Session, term *vte.Terminal) {
+		if sess == nil {
+			return
+		}
+		// User action is primary: immediately detach/mark disconnected in UI
+		// and terminate the underlying session/worker asynchronously without waiting.
+		sess.OnExit = nil
+		host := sess.Host
+		title := sess.Title
+		app.SFTPPanel.RemoveSession(sess.ID)
+		go func() {
+			_ = sess.Close()
+		}()
+		if term != nil && host != nil {
+			app.setSessionDisconnected(sess, term, host, title, nil)
+		}
+	}
+
 	app.TabView.OnReconnectRequested = func(sess *session.Session) {
 		if sess != nil && sess.Host != nil {
 			tab := app.TabView.FindTabBySession(sess)
@@ -1347,29 +1365,59 @@ func (app *AppWindow) handleSplit(sess *session.Session, vertical bool) {
 
 	bridge := pty.FromSlave(slaveFile)
 	initRows, initCols := term.GetRowCount(), term.GetColumnCount()
+	connectCtx, connectCancel := context.WithCancel(context.Background())
+	placeholder := session.NewConnectingSession("", targetHost, tab.Session.Title, targetHost.Notes, connectCancel)
+	app.manager.Register(placeholder)
+
+	if targetHost.Protocol != storage.ProtoLocal {
+		targetLabel := targetHost.Host
+		if targetLabel == "" {
+			targetLabel = targetHost.Name
+		}
+		term.FeedText("\x1b[1;36m" + i18n.Tf("[Подключение к %s...]", "[Connecting to %s...]", targetLabel) + "\x1b[0m\r\n")
+	}
+
+	if err := app.TabView.SplitActiveTab(tab, placeholder, term, vertical); err != nil {
+		log.Printf("[APP] ERROR in SplitActiveTab: %v", err)
+		connectCancel()
+		app.manager.Unregister(placeholder.ID)
+		_ = bridge.Close()
+		return
+	}
+
 	go func() {
-		newSess, err := worker.StartWorkerSession(context.Background(), targetHost, tab.Session.Title, app.settings.DefaultLogsDir, bridge, nil, initRows, initCols)
+		newSess, err := worker.StartWorkerSession(connectCtx, targetHost, tab.Session.Title, app.settings.DefaultLogsDir, bridge, nil, initRows, initCols)
 		glib.IdleAdd(func() {
-			if err != nil {
-				app.SetStatus(i18n.T("Ошибка создания сплита: ", "Error creating split: ") + err.Error())
-				log.Printf("[APP] ERROR creating split session: %v", err)
+			if placeholder.IsClosed() {
+				if newSess != nil {
+					go func() { _ = newSess.Close() }()
+				} else {
+					_ = bridge.Close()
+				}
 				return
 			}
+			if err != nil {
+				_ = bridge.Close()
+				app.SetStatus(i18n.T("Ошибка создания сплита: ", "Error creating split: ") + err.Error())
+				log.Printf("[APP] ERROR creating split session: %v", err)
+				app.setSessionDisconnected(placeholder, term, targetHost, tab.Session.Title, err)
+				return
+			}
+			app.manager.Detach(placeholder.ID)
 			app.manager.Register(newSess)
+			app.TabView.UpdateSessionForTerminal(term, newSess)
 			app.setupSessionDirectorySync(newSess, term)
 
 			// Propagate window resize to PTY and remote SSH
 			term.OnResize = func(rows, cols int) {
 				newSess.Resize(rows, cols)
 			}
-
-			err = app.TabView.SplitActiveTab(tab, newSess, term, vertical)
-			if err != nil {
-				log.Printf("[APP] ERROR in SplitActiveTab: %v", err)
-			} else {
-				app.SetStatus(i18n.T("Экран успешно разделен", "Screen split successfully"))
-				log.Printf("[APP] Split created successfully")
+			if r, c := term.GetRowCount(), term.GetColumnCount(); r > 0 && c > 0 {
+				newSess.Resize(r, c)
 			}
+
+			app.SetStatus(i18n.T("Экран успешно разделен", "Screen split successfully"))
+			log.Printf("[APP] Split created successfully")
 
 			if app.settings.AutoRestoreSessions {
 				app.SaveAllSessionState()
@@ -1434,52 +1482,72 @@ func (app *AppWindow) ConnectToHost(host *storage.Host) {
 
 	bridge := pty.FromSlave(slaveFile)
 	initRows, initCols := term.GetRowCount(), term.GetColumnCount()
+	connectCtx, connectCancel := context.WithCancel(context.Background())
+	placeholder := session.NewConnectingSession("", host, host.Name, host.Notes, connectCancel)
+	app.manager.Register(placeholder)
+
+	if host.Protocol != storage.ProtoLocal {
+		targetLabel := host.Host
+		if targetLabel == "" {
+			targetLabel = host.Name
+		}
+		term.FeedText("\x1b[1;36m" + i18n.Tf("[Подключение к %s...]", "[Connecting to %s...]", targetLabel) + "\x1b[0m\r\n")
+	}
+
+	// GUI-first: open tab immediately so dead/slow hosts never block the interface
+	_, _ = app.TabView.AddTab(placeholder, term)
+	app.NotesPanel.LoadSessionNotes(placeholder)
 
 	go func() {
 		app.sendWakeOnLANIfEnabled(host)
+		if connectCtx.Err() != nil {
+			_ = bridge.Close()
+			return
+		}
 		var jumpClient *cryptoSsh.Client
 		if host.ProxyJumpHost != "" {
 			log.Printf("[APP] ProxyJump configured: %s", host.ProxyJumpHost)
 			jumpClient = app.resolveJumpClient(host)
 		}
 
-		sess, err := worker.StartWorkerSession(context.Background(), host, host.Name, app.settings.DefaultLogsDir, bridge, jumpClient, initRows, initCols)
+		sess, err := worker.StartWorkerSession(connectCtx, host, host.Name, app.settings.DefaultLogsDir, bridge, jumpClient, initRows, initCols)
 		glib.IdleAdd(func() {
+			if placeholder.IsClosed() {
+				if sess != nil {
+					go func() { _ = sess.Close() }()
+				} else {
+					_ = bridge.Close()
+				}
+				return
+			}
 			if err != nil {
+				_ = bridge.Close()
 				errMsg := err.Error()
 				app.SetStatus(i18n.T("Ошибка подключения: ", "Connection error: ") + errMsg)
 				log.Printf("[APP] ERROR connecting to host %s: %v", host.Name, err)
 
 				if host.Protocol == storage.ProtoSerial && strings.Contains(strings.ToLower(errMsg), "permission denied") {
 					app.showSerialPermissionDialog(host, errMsg)
-					return
 				}
 
-				msgText := i18n.Tf("Не удалось подключиться к \"%s\":\n\n%s", "Failed to connect to \"%s\":\n\n%s", host.Name, errMsg)
-				dlg := gtk.MessageDialogNew(
-					app.Window,
-					gtk.DIALOG_MODAL,
-					gtk.MESSAGE_ERROR,
-					gtk.BUTTONS_OK,
-					"%s",
-					msgText,
-				)
-				dlg.SetTitle(i18n.T("Ошибка подключения", "Connection Error"))
-				dlg.Run()
-				dlg.Destroy()
+				// Report error inside the terminal tab without blocking the window with a modal dialog
+				app.setSessionDisconnected(placeholder, term, host, host.Name, err)
 				return
 			}
 
+			app.manager.Detach(placeholder.ID)
 			app.manager.Register(sess)
+			app.TabView.UpdateSessionForTerminal(term, sess)
 			app.setupSessionDirectorySync(sess, term)
 
 			// Propagate window resize to PTY and remote SSH
 			term.OnResize = func(rows, cols int) {
 				sess.Resize(rows, cols)
 			}
+			if r, c := term.GetRowCount(), term.GetColumnCount(); r > 0 && c > 0 {
+				sess.Resize(r, c)
+			}
 
-			// Add to notebook tab
-			_, _ = app.TabView.AddTab(sess, term)
 			app.NotesPanel.LoadSessionNotes(sess)
 
 			if sftpCl := sess.GetSFTPClient(); sftpCl != nil {
@@ -1720,50 +1788,8 @@ func (app *AppWindow) RestoreSavedSessions() {
 
 	sort.Ints(tabIndices)
 
-	totalSessions := len(savedSessions)
-	restoredCount := 0
-
-	finishSessionRestore := func() {
-		restoredCount++
-		if restoredCount >= totalSessions {
-			app.TabView.ReorderTabsByTargetIndex()
-			if savedActiveIdx, sErr := app.store.GetSetting("active_tab_index"); sErr == nil && savedActiveIdx != "" {
-				if idx, aErr := strconv.Atoi(savedActiveIdx); aErr == nil && idx >= 0 && idx < len(app.TabView.items) {
-					app.TabView.Notebook.SetCurrentPage(idx)
-					app.lastSavedMu.Lock()
-					app.lastSavedActiveTab = idx
-					app.lastSavedMu.Unlock()
-				}
-			}
-
-			// Seed delta caches from restored database rows and clear initial dirty/unread flags
-			app.lastSavedMu.Lock()
-			for _, st := range savedSessions {
-				metaKey := fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s|%s|%s|%s",
-					st.HostID, st.Title, st.Protocol, st.TabIndex, st.PaneIndex,
-					st.SplitParentID, st.SplitDirection, st.WorkingDir, st.Notes, st.HostSnapshot)
-				app.lastSavedPaneMeta[st.ID] = metaKey
-				scrollSum := sha256.Sum256([]byte(st.ScrollbackDump))
-				app.lastSavedPaneScroll[st.ID] = hex.EncodeToString(scrollSum[:])
-			}
-			app.lastSavedMu.Unlock()
-
-			for _, item := range app.TabView.items {
-				for _, p := range item.Panes {
-					p.HasUnsavedChanges = false
-					p.HasUnreadActivity = false
-					p.SuppressActivityFor(1500 * time.Millisecond)
-				}
-				app.TabView.UpdateTabTitle(item)
-			}
-
-			app.restoreMu.Lock()
-			app.isRestoring = false
-			app.restoreMu.Unlock()
-			log.Printf("[RESTORE] All %d sessions restored. isRestoring cleared.", restoredCount)
-		}
-	}
-
+	// Phase 1 (GUI-first): Create all tabs and split panes immediately in exact order
+	// with restored scrollback, then dial every session concurrently in the background.
 	for _, tIdx := range tabIndices {
 		grp := groups[tIdx]
 		st := grp.primary
@@ -1771,12 +1797,10 @@ func (app *AppWindow) RestoreSavedSessions() {
 		targetTabIndex := tIdx
 
 		var h *storage.Host
-		hostFoundInDB := false
 		if st.HostID != "" {
 			var dbErr error
 			h, dbErr = app.store.GetHost(st.HostID)
 			if h != nil {
-				hostFoundInDB = true
 				log.Printf("[RESTORE] Found host in DB: id=%q name=%q proto=%s host=%q port=%d", h.ID, h.Name, h.Protocol, h.Host, h.Port)
 			} else {
 				log.Printf("[RESTORE] GetHost(%q) returned nil, err=%v", st.HostID, dbErr)
@@ -1803,16 +1827,13 @@ func (app *AppWindow) RestoreSavedSessions() {
 				}
 			}
 		}
-		_ = hostFoundInDB // used for future logic if needed
 
 		term, err := vte.NewTerminal()
 		if err != nil {
-			totalSessions -= (1 + len(splits))
 			continue
 		}
 		slaveFile, err := term.SetupNativePTY()
 		if err != nil {
-			totalSessions -= (1 + len(splits))
 			continue
 		}
 		if h.FontName != "" {
@@ -1824,143 +1845,145 @@ func (app *AppWindow) RestoreSavedSessions() {
 		bridge := pty.FromSlave(slaveFile)
 
 		savedState := st
-		hostCopy := h
-		splitStates := splits
-
+		hostCopy := *h
 		if hostCopy.Protocol == storage.ProtoLocal && savedState.WorkingDir != "" {
 			hostCopy.Notes = savedState.WorkingDir
 		}
 
+		if savedState.ScrollbackDump != "" {
+			restored := session.FormatRestoredText(savedState.ScrollbackDump, savedState.SavedAt)
+			if restored != "" {
+				term.FeedText(restored)
+			}
+		}
+		if hostCopy.Protocol != storage.ProtoLocal {
+			targetLabel := hostCopy.Host
+			if targetLabel == "" {
+				targetLabel = hostCopy.Name
+			}
+			term.FeedText("\x1b[1;36m" + i18n.Tf("[Подключение к %s...]", "[Connecting to %s...]", targetLabel) + "\x1b[0m\r\n")
+		}
+
+		connectCtx, connectCancel := context.WithCancel(context.Background())
+		placeholder := session.NewConnectingSession(savedState.ID, &hostCopy, savedState.Title, savedState.Notes, connectCancel)
+		app.manager.Register(placeholder)
+
+		tabItem, _ := app.TabView.AddTab(placeholder, term)
+		tabItem.TargetTabIndex = targetTabIndex
+		app.NotesPanel.LoadSessionNotes(placeholder)
+
+		// Sort split children by PaneIndex so parent panes exist before their children
+		sort.Slice(splits, func(i, j int) bool {
+			return splits[i].PaneIndex < splits[j].PaneIndex
+		})
+		for _, chState := range splits {
+			app.restoreSplitPane(tabItem, chState)
+		}
+
 		initRows, initCols := term.GetRowCount(), term.GetColumnCount()
-		go func() {
+		go func(stCopy storage.SavedSessionState, hCfg storage.Host, pSess *session.Session, t *vte.Terminal, b *pty.PTYBridge, ctx context.Context) {
 			log.Printf("[RESTORE] Starting session %q: host_id=%q proto=%s host=%q port=%d user=%q key=%q",
-				savedState.Title, hostCopy.ID, hostCopy.Protocol, hostCopy.Host, hostCopy.Port, hostCopy.Username, hostCopy.KeyPath)
-			sess, err := worker.StartWorkerSession(context.Background(), hostCopy, savedState.Title, app.settings.DefaultLogsDir, bridge, nil, initRows, initCols)
+				stCopy.Title, hCfg.ID, hCfg.Protocol, hCfg.Host, hCfg.Port, hCfg.Username, hCfg.KeyPath)
+			sess, err := worker.StartWorkerSession(ctx, &hCfg, stCopy.Title, app.settings.DefaultLogsDir, b, nil, initRows, initCols)
 			glib.IdleAdd(func() {
-				if err != nil {
-					log.Printf("[RESTORE] Failed to start session for %s: %v", savedState.Title, err)
-					sess = &session.Session{
-						ID:    savedState.ID,
-						Host:  hostCopy,
-						Title: savedState.Title,
-						Notes: savedState.Notes,
-					}
-					app.manager.Register(sess)
-
-					if savedState.ScrollbackDump != "" {
-						restored := session.FormatRestoredText(savedState.ScrollbackDump, savedState.SavedAt)
-						if restored != "" {
-							term.FeedText(restored)
-						}
-					}
-
-					tabItem, _ := app.TabView.AddTab(sess, term)
-					tabItem.TargetTabIndex = targetTabIndex
-					app.TabView.ReorderTabsByTargetIndex()
-
-					app.NotesPanel.LoadSessionNotes(sess)
-					app.setSessionDisconnected(sess, term, hostCopy, savedState.Title, err)
-					finishSessionRestore()
-
-					// Sort split children by PaneIndex so parent panes are restored before their children
-					sort.Slice(splitStates, func(i, j int) bool {
-						return splitStates[i].PaneIndex < splitStates[j].PaneIndex
-					})
-
-					// Restore split children into this tabItem sequentially
-					var restoreNextSplit func(idx int)
-					restoreNextSplit = func(idx int) {
-						if idx >= len(splitStates) {
-							return
-						}
-						chState := splitStates[idx]
-						app.restoreSplitPane(tabItem, chState, func() {
-							finishSessionRestore()
-							restoreNextSplit(idx + 1)
-						})
-					}
-					if len(splitStates) > 0 {
-						restoreNextSplit(0)
+				if pSess.IsClosed() {
+					if sess != nil {
+						go func() { _ = sess.Close() }()
+					} else {
+						_ = b.Close()
 					}
 					return
 				}
-				sess.ID = savedState.ID
-				sess.Notes = savedState.Notes
+				if err != nil {
+					_ = b.Close()
+					log.Printf("[RESTORE] Failed to start session for %s: %v", stCopy.Title, err)
+					app.setSessionDisconnected(pSess, t, &hCfg, stCopy.Title, err)
+					return
+				}
+				sess.ID = stCopy.ID
+				sess.Notes = stCopy.Notes
+				app.manager.Detach(pSess.ID)
 				app.manager.Register(sess)
-				app.setupSessionDirectorySync(sess, term)
+				app.TabView.UpdateSessionForTerminal(t, sess)
+				app.setupSessionDirectorySync(sess, t)
 
-				term.OnResize = func(rows, cols int) {
+				t.OnResize = func(rows, cols int) {
 					sess.Resize(rows, cols)
 				}
-				if savedState.ScrollbackDump != "" {
-					restored := session.FormatRestoredText(savedState.ScrollbackDump, savedState.SavedAt)
-					if restored != "" {
-						term.FeedText(restored)
-					}
+				if r, c := t.GetRowCount(), t.GetColumnCount(); r > 0 && c > 0 {
+					sess.Resize(r, c)
 				}
 
-				tabItem, _ := app.TabView.AddTab(sess, term)
-				tabItem.TargetTabIndex = targetTabIndex
-				app.TabView.ReorderTabsByTargetIndex()
-
-				app.NotesPanel.LoadSessionNotes(sess)
 				if sftpCl := sess.GetSFTPClient(); sftpCl != nil {
-					app.SFTPPanel.AttachClient(sess.ID, hostCopy.ID, sftpCl, app.settings.DefaultEditor)
+					app.SFTPPanel.AttachClient(sess.ID, hCfg.ID, sftpCl, app.settings.DefaultEditor)
 				}
 
-				app.attachSessionExitHandler(sess, term, hostCopy, savedState.Title)
-				app.wireSerialAutoBaud(sess, hostCopy, term)
+				app.attachSessionExitHandler(sess, t, &hCfg, stCopy.Title)
+				app.wireSerialAutoBaud(sess, &hCfg, t)
 
-				if savedState.WorkingDir != "" && savedState.WorkingDir != "~" {
-					targetDir := savedState.WorkingDir
+				if stCopy.WorkingDir != "" && stCopy.WorkingDir != "~" {
+					targetDir := stCopy.WorkingDir
 					go func() {
 						time.Sleep(500 * time.Millisecond)
 						glib.IdleAdd(func() {
-							if term != nil {
-								term.FeedChild(fmt.Sprintf("cd %q\n", targetDir))
+							if sess.IsClosed() {
+								return
 							}
-							if sess.SFTPClient != nil {
-								sess.SFTPClient.SetCurrentDir(targetDir)
-								app.SFTPPanel.LoadDirectory(targetDir)
+							if t != nil {
+								t.FeedChild(fmt.Sprintf("cd %q\n", targetDir))
+							}
+							if sftpCl := sess.GetSFTPClient(); sftpCl != nil {
+								sftpCl.SetCurrentDir(targetDir)
+								if app.SFTPPanel.GetCurrentSessionID() == sess.ID {
+									app.SFTPPanel.LoadDirectory(targetDir)
+								}
 							}
 						})
 					}()
 				}
-
-				finishSessionRestore()
-
-				// Sort split children by PaneIndex so parent panes are restored before their children
-				sort.Slice(splitStates, func(i, j int) bool {
-					return splitStates[i].PaneIndex < splitStates[j].PaneIndex
-				})
-
-				// Restore split children into this tabItem sequentially
-				var restoreNextSplit func(idx int)
-				restoreNextSplit = func(idx int) {
-					if idx >= len(splitStates) {
-						return
-					}
-					chState := splitStates[idx]
-					app.restoreSplitPane(tabItem, chState, func() {
-						finishSessionRestore()
-						restoreNextSplit(idx + 1)
-					})
-				}
-				if len(splitStates) > 0 {
-					restoreNextSplit(0)
-				}
 			})
-		}()
+		}(savedState, hostCopy, placeholder, term, bridge, connectCtx)
 	}
 
-	if totalSessions <= 0 {
-		app.restoreMu.Lock()
-		app.isRestoring = false
-		app.restoreMu.Unlock()
+	// Finalize UI layout immediately without waiting for remote network timeouts
+	app.TabView.ReorderTabsByTargetIndex()
+	if savedActiveIdx, sErr := app.store.GetSetting("active_tab_index"); sErr == nil && savedActiveIdx != "" {
+		if idx, aErr := strconv.Atoi(savedActiveIdx); aErr == nil && idx >= 0 && idx < len(app.TabView.items) {
+			app.TabView.Notebook.SetCurrentPage(idx)
+			app.lastSavedMu.Lock()
+			app.lastSavedActiveTab = idx
+			app.lastSavedMu.Unlock()
+		}
 	}
+
+	// Seed delta caches from restored database rows and clear initial dirty/unread flags
+	app.lastSavedMu.Lock()
+	for _, st := range savedSessions {
+		metaKey := fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s|%s|%s|%s",
+			st.HostID, st.Title, st.Protocol, st.TabIndex, st.PaneIndex,
+			st.SplitParentID, st.SplitDirection, st.WorkingDir, st.Notes, st.HostSnapshot)
+		app.lastSavedPaneMeta[st.ID] = metaKey
+		scrollSum := sha256.Sum256([]byte(st.ScrollbackDump))
+		app.lastSavedPaneScroll[st.ID] = hex.EncodeToString(scrollSum[:])
+	}
+	app.lastSavedMu.Unlock()
+
+	for _, item := range app.TabView.items {
+		for _, p := range item.Panes {
+			p.HasUnsavedChanges = false
+			p.HasUnreadActivity = false
+			p.SuppressActivityFor(1500 * time.Millisecond)
+		}
+		app.TabView.UpdateTabTitle(item)
+	}
+
+	app.restoreMu.Lock()
+	app.isRestoring = false
+	app.restoreMu.Unlock()
+	log.Printf("[RESTORE] UI restored immediately for %d saved session(s); background dials running.", len(savedSessions))
 }
 
-func (app *AppWindow) restoreSplitPane(tabItem *TabItem, st storage.SavedSessionState, onDone func()) {
+func (app *AppWindow) restoreSplitPane(tabItem *TabItem, st storage.SavedSessionState) {
 	var h *storage.Host
 	if st.HostID != "" {
 		h, _ = app.store.GetHost(st.HostID)
@@ -1986,16 +2009,10 @@ func (app *AppWindow) restoreSplitPane(tabItem *TabItem, st storage.SavedSession
 
 	term, err := vte.NewTerminal()
 	if err != nil {
-		if onDone != nil {
-			onDone()
-		}
 		return
 	}
 	slaveFile, err := term.SetupNativePTY()
 	if err != nil {
-		if onDone != nil {
-			onDone()
-		}
 		return
 	}
 	if h.FontName != "" {
@@ -2011,76 +2028,79 @@ func (app *AppWindow) restoreSplitPane(tabItem *TabItem, st storage.SavedSession
 		hCopy.Notes = st.WorkingDir
 	}
 
+	if st.ScrollbackDump != "" {
+		restored := session.FormatRestoredText(st.ScrollbackDump, st.SavedAt)
+		if restored != "" {
+			term.FeedText(restored)
+		}
+	}
+	if hCopy.Protocol != storage.ProtoLocal {
+		targetLabel := hCopy.Host
+		if targetLabel == "" {
+			targetLabel = hCopy.Name
+		}
+		term.FeedText("\x1b[1;36m" + i18n.Tf("[Подключение к %s...]", "[Connecting to %s...]", targetLabel) + "\x1b[0m\r\n")
+	}
+
+	connectCtx, connectCancel := context.WithCancel(context.Background())
+	placeholder := session.NewConnectingSession(st.ID, &hCopy, st.Title, st.Notes, connectCancel)
+	app.manager.Register(placeholder)
+
+	var targetParent *TerminalPane
+	if st.SplitParentID != "" {
+		targetParent = app.TabView.FindPaneBySessionID(tabItem, st.SplitParentID)
+	}
+	isVertical := st.SplitDirection == "vertical" || st.SplitDirection == "left-right"
+	_ = app.TabView.SplitPane(tabItem, targetParent, placeholder, term, isVertical)
+
 	initRows, initCols := term.GetRowCount(), term.GetColumnCount()
 	go func() {
-		sess, err := worker.StartWorkerSession(context.Background(), &hCopy, st.Title, app.settings.DefaultLogsDir, bridge, nil, initRows, initCols)
+		sess, err := worker.StartWorkerSession(connectCtx, &hCopy, st.Title, app.settings.DefaultLogsDir, bridge, nil, initRows, initCols)
 		glib.IdleAdd(func() {
-			defer func() {
-				if onDone != nil {
-					onDone()
+			if placeholder.IsClosed() {
+				if sess != nil {
+					go func() { _ = sess.Close() }()
+				} else {
+					_ = bridge.Close()
 				}
-			}()
-
+				return
+			}
 			if err != nil {
+				_ = bridge.Close()
 				log.Printf("[RESTORE] Failed to restore split session %s: %v", st.Title, err)
-				sess = &session.Session{
-					ID:    st.ID,
-					Host:  h,
-					Title: st.Title,
-					Notes: st.Notes,
-				}
-				app.manager.Register(sess)
-
-				if st.ScrollbackDump != "" {
-					restored := session.FormatRestoredText(st.ScrollbackDump, st.SavedAt)
-					if restored != "" {
-						term.FeedText(restored)
-					}
-				}
-
-				var targetParent *TerminalPane
-				if st.SplitParentID != "" {
-					targetParent = app.TabView.FindPaneBySessionID(tabItem, st.SplitParentID)
-				}
-				isVertical := st.SplitDirection == "vertical" || st.SplitDirection == "left-right"
-				_ = app.TabView.SplitPane(tabItem, targetParent, sess, term, isVertical)
-				app.setSessionDisconnected(sess, term, h, st.Title, err)
+				app.setSessionDisconnected(placeholder, term, &hCopy, st.Title, err)
 				return
 			}
 			sess.ID = st.ID
 			sess.Notes = st.Notes
+			app.manager.Detach(placeholder.ID)
 			app.manager.Register(sess)
+			app.TabView.UpdateSessionForTerminal(term, sess)
 			app.setupSessionDirectorySync(sess, term)
 
 			term.OnResize = func(rows, cols int) {
 				sess.Resize(rows, cols)
 			}
-			if st.ScrollbackDump != "" {
-				restored := session.FormatRestoredText(st.ScrollbackDump, st.SavedAt)
-				if restored != "" {
-					term.FeedText(restored)
-				}
+			if r, c := term.GetRowCount(), term.GetColumnCount(); r > 0 && c > 0 {
+				sess.Resize(r, c)
 			}
 
-			var targetParent *TerminalPane
-			if st.SplitParentID != "" {
-				targetParent = app.TabView.FindPaneBySessionID(tabItem, st.SplitParentID)
-			}
-			isVertical := st.SplitDirection == "vertical" || st.SplitDirection == "left-right"
-			_ = app.TabView.SplitPane(tabItem, targetParent, sess, term, isVertical)
-			app.attachSessionExitHandler(sess, term, h, st.Title)
-			app.wireSerialAutoBaud(sess, h, term)
+			app.attachSessionExitHandler(sess, term, &hCopy, st.Title)
+			app.wireSerialAutoBaud(sess, &hCopy, term)
 
 			if st.WorkingDir != "" && st.WorkingDir != "~" {
 				targetDir := st.WorkingDir
 				go func() {
 					time.Sleep(500 * time.Millisecond)
 					glib.IdleAdd(func() {
+						if sess.IsClosed() {
+							return
+						}
 						if term != nil {
 							term.FeedChild(fmt.Sprintf("cd %q\n", targetDir))
 						}
-						if sess.SFTPClient != nil {
-							sess.SFTPClient.SetCurrentDir(targetDir)
+						if sftpCl := sess.GetSFTPClient(); sftpCl != nil {
+							sftpCl.SetCurrentDir(targetDir)
 						}
 					})
 				}()
@@ -2643,12 +2663,14 @@ func (app *AppWindow) setupSessionDirectorySync(sess *session.Session, term *vte
 	}
 }
 
-// ShowError displays an explicit modal error dialog
+// ShowError displays a non-blocking error dialog so background errors never freeze the UI
 func (app *AppWindow) ShowError(title, msg string) {
-	dlg := gtk.MessageDialogNew(app.Window, gtk.DIALOG_MODAL, gtk.MESSAGE_ERROR, gtk.BUTTONS_OK, "%s", msg)
+	dlg := gtk.MessageDialogNew(app.Window, gtk.DIALOG_DESTROY_WITH_PARENT, gtk.MESSAGE_ERROR, gtk.BUTTONS_OK, "%s", msg)
 	dlg.SetTitle(title)
-	dlg.Run()
-	dlg.Destroy()
+	dlg.Connect("response", func(_ *gtk.Dialog, _ gtk.ResponseType) {
+		dlg.Destroy()
+	})
+	dlg.ShowAll()
 }
 
 // showSerialPermissionDialog shows an actionable dialog when serial port access is denied

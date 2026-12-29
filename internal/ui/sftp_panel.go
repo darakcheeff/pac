@@ -358,6 +358,7 @@ func NewSFTPPanel(watcherMgr *watcher.RemoteEditManager) (*SFTPPanel, error) {
 
 		if len(uris) > 0 {
 			glib.IdleAdd(func() {
+				var localPaths []string
 				for _, uStr := range uris {
 					uStr = strings.TrimSpace(uStr)
 					if uStr == "" {
@@ -371,8 +372,11 @@ func NewSFTPPanel(watcherMgr *watcher.RemoteEditManager) (*SFTPPanel, error) {
 						localPath = filepath.Clean(strings.TrimPrefix(uStr, "file://"))
 					}
 					if localPath != "" {
-						panel.UploadLocalFile(localPath)
+						localPaths = append(localPaths, localPath)
 					}
+				}
+				if len(localPaths) > 0 {
+					panel.UploadLocalFiles(localPaths)
 				}
 			})
 			return
@@ -797,8 +801,20 @@ func (sp *SFTPPanel) loadDirectoryInternal(sessionID string, client *sftp.Client
 	})
 }
 
-// UploadLocalFile uploads local file to current remote directory with progress
+// UploadLocalFile uploads a single local file to the current remote directory with progress
 func (sp *SFTPPanel) UploadLocalFile(localPath string) {
+	if localPath == "" {
+		return
+	}
+	sp.UploadLocalFiles([]string{localPath})
+}
+
+// UploadLocalFiles uploads one or more local files sequentially to the current remote directory with progress
+func (sp *SFTPPanel) UploadLocalFiles(localPaths []string) {
+	if len(localPaths) == 0 {
+		return
+	}
+
 	sp.sessMu.Lock()
 	sessionID := sp.currentSessID
 	client := sp.client
@@ -814,67 +830,141 @@ func (sp *SFTPPanel) UploadLocalFile(localPath string) {
 		return
 	}
 
-	fileName := filepath.Base(localPath)
-	remoteDest := joinRemotePath(sp.currentDirLocked(), fileName)
+	remoteDir := sp.currentDirLocked()
+	totalFiles := len(localPaths)
+	firstFileName := filepath.Base(localPaths[0])
+	initialLabel := firstFileName
+	if totalFiles > 1 {
+		initialLabel = fmt.Sprintf("[1/%d] %s", totalFiles, firstFileName)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	sData.Transfer = SessionTransferState{
 		IsTransferring: true,
 		TransferType:   "upload",
-		FileName:       fileName,
+		FileName:       initialLabel,
 		Fraction:       0.0,
-		StatusText:     i18n.T("Выгрузка: ", "Uploading: ") + fileName,
+		StatusText:     i18n.T("Выгрузка: ", "Uploading: ") + initialLabel,
 		CancelFunc:     cancel,
 	}
 	sp.sessMu.Unlock()
 
-	sp.StatusLabel.SetText(i18n.T("Выгрузка: ", "Uploading: ") + fileName)
+	sp.StatusLabel.SetText(i18n.T("Выгрузка: ", "Uploading: ") + initialLabel)
 	sp.ProgressBar.SetFraction(0.0)
 	sp.CancelBtn.SetVisible(true)
 
+	pathsCopy := make([]string, len(localPaths))
+	copy(pathsCopy, localPaths)
+
 	go func() {
-		err := client.UploadFile(ctx, localPath, remoteDest, func(transferred, total int64, speed float64) {
-			if total <= 0 {
-				return
+		uploadedCount := 0
+		canceled := false
+		var failedMsgs []string
+		var singleErr error
+
+		for idx, localPath := range pathsCopy {
+			if ctx.Err() != nil {
+				canceled = true
+				break
 			}
-			fraction := float64(transferred) / float64(total)
-			speedStr := formatFileSize(int64(speed)) + "/s"
-			statusText := fmt.Sprintf("%s %s (%.0f%%, %s)",
-				i18n.T("Выгрузка: ", "Uploading: "),
-				fileName,
-				fraction*100,
-				speedStr,
-			)
+
+			fileName := filepath.Base(localPath)
+			remoteDest := joinRemotePath(remoteDir, fileName)
+			displayName := fileName
+			if totalFiles > 1 {
+				displayName = fmt.Sprintf("[%d/%d] %s", idx+1, totalFiles, fileName)
+			}
+
+			baseFraction := float64(idx) / float64(totalFiles)
+			startStatus := i18n.T("Выгрузка: ", "Uploading: ") + displayName
 
 			sp.sessMu.Lock()
 			if sd, ok := sp.sessions[sessionID]; ok {
-				sd.Transfer.Fraction = fraction
-				sd.Transfer.StatusText = statusText
+				sd.Transfer.FileName = displayName
+				sd.Transfer.Fraction = baseFraction
+				sd.Transfer.StatusText = startStatus
 			}
 			sp.sessMu.Unlock()
 
-			if atomic.CompareAndSwapInt32(&sData.Transfer.uiUpdatePending, 0, 1) {
+			if idx > 0 {
+				fracSnap := baseFraction
+				statusSnap := startStatus
 				glib.IdleAdd(func() {
-					atomic.StoreInt32(&sData.Transfer.uiUpdatePending, 0)
 					sp.sessMu.Lock()
 					isCurrent := (sp.currentSessID == sessionID)
 					sp.sessMu.Unlock()
 					if isCurrent {
-						sp.ProgressBar.SetFraction(fraction)
-						sp.StatusLabel.SetText(statusText)
+						sp.ProgressBar.SetFraction(fracSnap)
+						sp.StatusLabel.SetText(statusSnap)
 					}
 				})
 			}
-		})
+
+			err := client.UploadFile(ctx, localPath, remoteDest, func(transferred, total int64, speed float64) {
+				if total <= 0 {
+					return
+				}
+				fileFraction := float64(transferred) / float64(total)
+				overallFraction := (float64(idx) + fileFraction) / float64(totalFiles)
+				speedStr := formatFileSize(int64(speed)) + "/s"
+				statusText := fmt.Sprintf("%s%s (%.0f%%, %s)",
+					i18n.T("Выгрузка: ", "Uploading: "),
+					displayName,
+					fileFraction*100,
+					speedStr,
+				)
+
+				sp.sessMu.Lock()
+				if sd, ok := sp.sessions[sessionID]; ok {
+					sd.Transfer.Fraction = overallFraction
+					sd.Transfer.StatusText = statusText
+				}
+				sp.sessMu.Unlock()
+
+				if atomic.CompareAndSwapInt32(&sData.Transfer.uiUpdatePending, 0, 1) {
+					glib.IdleAdd(func() {
+						atomic.StoreInt32(&sData.Transfer.uiUpdatePending, 0)
+						sp.sessMu.Lock()
+						isCurrent := (sp.currentSessID == sessionID)
+						sp.sessMu.Unlock()
+						if isCurrent {
+							sp.ProgressBar.SetFraction(overallFraction)
+							sp.StatusLabel.SetText(statusText)
+						}
+					})
+				}
+			})
+
+			if err == nil {
+				uploadedCount++
+			} else if err == context.Canceled || ctx.Err() == context.Canceled {
+				singleErr = context.Canceled
+				canceled = true
+				break
+			} else {
+				singleErr = err
+				failedMsgs = append(failedMsgs, fmt.Sprintf("%s: %v", fileName, err))
+			}
+		}
 
 		glib.IdleAdd(func() {
 			var finalStatus string
-			if err == nil {
-				finalStatus = i18n.T("Выгрузка завершена: ", "Upload completed: ") + fileName
-			} else if err == context.Canceled {
-				finalStatus = i18n.T("Выгрузка отменена: ", "Upload canceled: ") + fileName
+			if totalFiles == 1 {
+				if singleErr == nil {
+					finalStatus = i18n.T("Выгрузка завершена: ", "Upload completed: ") + firstFileName
+				} else if canceled {
+					finalStatus = i18n.T("Выгрузка отменена: ", "Upload canceled: ") + firstFileName
+				} else {
+					finalStatus = i18n.T("Ошибка выгрузки: ", "Upload error: ") + singleErr.Error()
+				}
 			} else {
-				finalStatus = i18n.T("Ошибка выгрузки: ", "Upload error: ") + err.Error()
+				if canceled {
+					finalStatus = i18n.Tf("Выгрузка отменена (загружено %d из %d)", "Upload canceled (uploaded %d of %d)", uploadedCount, totalFiles)
+				} else if len(failedMsgs) > 0 {
+					finalStatus = i18n.Tf("Выгружено %d из %d (ошибок: %d)", "Uploaded %d of %d (errors: %d)", uploadedCount, totalFiles, len(failedMsgs))
+				} else {
+					finalStatus = i18n.Tf("Выгружено файлов: %d", "Uploaded files: %d", uploadedCount)
+				}
 			}
 
 			sp.sessMu.Lock()
@@ -892,13 +982,19 @@ func (sp *SFTPPanel) UploadLocalFile(localPath string) {
 				sp.ProgressBar.SetFraction(0.0)
 				sp.CancelBtn.SetVisible(false)
 				sp.StatusLabel.SetText(finalStatus)
-				if err == nil {
+				if uploadedCount > 0 {
 					sp.LoadDirectory(sp.GetCurrentDir())
-				} else if err != context.Canceled {
-					sp.showError(i18n.T("Ошибка выгрузки файла", "Upload Error"),
-						i18n.Tf("Не удалось выгрузить файл \"%s\":\n\n%s", "Failed to upload file \"%s\":\n\n%s", fileName, err.Error()))
 				}
-			} else if err == nil {
+				if len(failedMsgs) > 0 {
+					if totalFiles == 1 && singleErr != nil {
+						sp.showError(i18n.T("Ошибка выгрузки файла", "Upload Error"),
+							i18n.Tf("Не удалось выгрузить файл \"%s\":\n\n%s", "Failed to upload file \"%s\":\n\n%s", firstFileName, singleErr.Error()))
+					} else {
+						sp.showError(i18n.T("Ошибка выгрузки файлов", "Upload Errors"),
+							i18n.Tf("Не удалось выгрузить некоторые файлы:\n\n%s", "Failed to upload some files:\n\n%s", strings.Join(failedMsgs, "\n")))
+					}
+				}
+			} else if uploadedCount > 0 {
 				go sp.loadDirectoryInternal(sessionID, client, sp.GetCurrentDir())
 			}
 		})
@@ -915,14 +1011,14 @@ func (sp *SFTPPanel) showUploadFileChooser() {
 
 	PickFilesOutOfProcess(
 		"open",
-		i18n.T("Выберите файл для выгрузки на сервер", "Select file to upload"),
+		i18n.T("Выберите файлы для выгрузки на сервер", "Select files to upload"),
 		initialDir,
 		"",
 		true,
 		func(paths []string) {
-			for _, path := range paths {
-				sp.lastLocalDir = filepath.Dir(path)
-				sp.UploadLocalFile(path)
+			if len(paths) > 0 {
+				sp.lastLocalDir = filepath.Dir(paths[0])
+				sp.UploadLocalFiles(paths)
 			}
 		},
 	)
@@ -1598,10 +1694,12 @@ func formatFileSize(size int64) string {
 }
 
 func (sp *SFTPPanel) showError(title, msg string) {
-	dlg := gtk.MessageDialogNew(nil, gtk.DIALOG_MODAL, gtk.MESSAGE_ERROR, gtk.BUTTONS_OK, "%s", msg)
+	dlg := gtk.MessageDialogNew(nil, gtk.DIALOG_DESTROY_WITH_PARENT, gtk.MESSAGE_ERROR, gtk.BUTTONS_OK, "%s", msg)
 	dlg.SetTitle(title)
-	dlg.Run()
-	dlg.Destroy()
+	dlg.Connect("response", func(_ *gtk.Dialog, _ gtk.ResponseType) {
+		dlg.Destroy()
+	})
+	dlg.ShowAll()
 }
 
 // UpdateTheme updates SFTP button icons based on dark/light mode

@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/darakcheeff/pac/internal/storage"
 )
@@ -37,7 +39,8 @@ func (m *Manager) Register(sess *Session) {
 	m.sessions[sess.ID] = sess
 }
 
-// Unregister removes and closes session
+// Unregister removes the session from the registry and closes it asynchronously
+// so callers on the GTK main thread never block waiting for network/worker shutdown.
 func (m *Manager) Unregister(sessionID string) {
 	m.mu.Lock()
 	sess, exists := m.sessions[sessionID]
@@ -47,8 +50,17 @@ func (m *Manager) Unregister(sessionID string) {
 	m.mu.Unlock()
 
 	if exists && sess != nil {
-		_ = sess.Close()
+		go func() {
+			_ = sess.Close()
+		}()
 	}
+}
+
+// Detach removes a session from the registry without closing it (used when swapping a placeholder session).
+func (m *Manager) Detach(sessionID string) {
+	m.mu.Lock()
+	delete(m.sessions, sessionID)
+	m.mu.Unlock()
 }
 
 // Get returns session by ID
@@ -86,13 +98,27 @@ func (m *Manager) BroadcastInput(input string, sessionIDs []string) int {
 	}
 	m.mu.RUnlock()
 
-	count := 0
+	var count int32
+	var wg sync.WaitGroup
 	for _, s := range targets {
-		if err := s.SendInput(input); err == nil {
-			count++
-		}
+		wg.Add(1)
+		go func(sess *Session) {
+			defer wg.Done()
+			if err := sess.SendInput(input); err == nil {
+				atomic.AddInt32(&count, 1)
+			}
+		}(s)
 	}
-	return count
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+	}
+	return int(atomic.LoadInt32(&count))
 }
 
 // GlobalSearch performs full-text search across scrollback buffers of all active sessions
@@ -143,14 +169,31 @@ func (m *Manager) GlobalSearch(ctx context.Context, query string, caseSensitive 
 	return results
 }
 
-// CloseAll closes all open sessions
+// CloseAll closes all open sessions concurrently with a bounded deadline so exit never hangs.
 func (m *Manager) CloseAll() {
 	m.mu.Lock()
 	sessions := m.sessions
 	m.sessions = make(map[string]*Session)
 	m.mu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, s := range sessions {
-		_ = s.Close()
+		if s == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(sess *Session) {
+			defer wg.Done()
+			_ = sess.Close()
+		}(s)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
 	}
 }

@@ -220,7 +220,7 @@ func (sp *SessionProcess) IsAlive() bool {
 	return !sp.closed
 }
 
-// Close gracefully terminates the worker process, escalating to SIGKILL if needed.
+// Close terminates the worker process promptly without waiting indefinitely on a hung process.
 func (sp *SessionProcess) Close() error {
 	sp.mu.Lock()
 	if sp.closed {
@@ -232,15 +232,18 @@ func (sp *SessionProcess) Close() error {
 	proc := sp.cmd.Process
 	sp.mu.Unlock()
 
-	_ = sp.enc.Send(Command{Type: CmdClose})
-	if stdin != nil {
-		_ = stdin.Close()
-	}
+	// Send graceful close asynchronously so a full stdin pipe on a hung worker cannot block Close().
+	go func() {
+		_ = sp.enc.Send(Command{Type: CmdClose})
+		if stdin != nil {
+			_ = stdin.Close()
+		}
+	}()
 
 	select {
 	case <-sp.done:
 		return nil
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(300 * time.Millisecond):
 	}
 
 	if proc != nil {
@@ -249,7 +252,7 @@ func (sp *SessionProcess) Close() error {
 	select {
 	case <-sp.done:
 		return nil
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(200 * time.Millisecond):
 	}
 
 	if proc != nil {

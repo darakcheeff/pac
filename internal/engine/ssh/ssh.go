@@ -367,6 +367,14 @@ func (s *SSHSession) keepAliveLoop() {
 	ticker := time.NewTicker(s.keepAliveInterval)
 	defer ticker.Stop()
 
+	kaTimeout := s.keepAliveInterval
+	if kaTimeout < 5*time.Second {
+		kaTimeout = 5 * time.Second
+	}
+	if kaTimeout > 15*time.Second {
+		kaTimeout = 15 * time.Second
+	}
+
 	missed := 0
 	for {
 		select {
@@ -381,8 +389,26 @@ func (s *SSHSession) keepAliveLoop() {
 			client := s.client
 			s.mu.Unlock()
 
-			// Send SSH keepalive request
-			_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+			// Send SSH keepalive request with a bounded timeout so blackholed networks
+			// don't hang SendRequest until OS TCP retransmission timeout (~15 min).
+			errCh := make(chan error, 1)
+			go func(cl *ssh.Client) {
+				_, _, err := cl.SendRequest("keepalive@openssh.com", true, nil)
+				errCh <- err
+			}(client)
+
+			var err error
+			timer := time.NewTimer(kaTimeout)
+			select {
+			case <-s.ctx.Done():
+				timer.Stop()
+				return
+			case err = <-errCh:
+				timer.Stop()
+			case <-timer.C:
+				err = fmt.Errorf("keepalive timeout after %v", kaTimeout)
+			}
+
 			if err != nil {
 				missed++
 				log.Printf("[SSH] Keepalive missed (%d/%d): %v", missed, s.keepAliveCountMax, err)

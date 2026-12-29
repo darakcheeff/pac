@@ -60,8 +60,9 @@ func NewBroadcastBar(manager *session.Manager) (*BroadcastBar, error) {
 	sendAction := func() {
 		text, _ := entry.GetText()
 		if text != "" {
-			manager.BroadcastInput(text+"\n", nil)
+			payload := text + "\n"
 			entry.SetText("")
+			go manager.BroadcastInput(payload, nil)
 		}
 	}
 

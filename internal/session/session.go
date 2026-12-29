@@ -110,6 +110,25 @@ type Session struct {
 	StartedAt time.Time
 }
 
+// NewConnectingSession creates a lightweight placeholder session displayed immediately
+// in the UI while a background connection is being established.
+func NewConnectingSession(id string, host *storage.Host, title, notes string, cancel context.CancelFunc) *Session {
+	if id == "" {
+		id = fmt.Sprintf("sess-%d", time.Now().UnixNano())
+	}
+	if title == "" && host != nil {
+		title = host.Name
+	}
+	return &Session{
+		ID:        id,
+		Host:      host,
+		Title:     title,
+		Notes:     notes,
+		cancel:    cancel,
+		StartedAt: time.Now(),
+	}
+}
+
 // SetFocusTracking records whether the remote application enabled DECSET 1004 focus tracking
 func (s *Session) SetFocusTracking(enabled bool) {
 	if s == nil {
@@ -381,7 +400,9 @@ func (s *Session) Resize(rows, cols int) {
 		_ = s.PTY.SetSize(pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
 	}
 	if s.Worker != nil {
-		_ = s.Worker.Resize(rows, cols)
+		go func(w WorkerHandle, r, c int) {
+			_ = w.Resize(r, c)
+		}(s.Worker, rows, cols)
 		return
 	}
 	if s.SSHSession != nil {
@@ -583,7 +604,9 @@ func (s *Session) Close() error {
 // NotifyDirectory updates the tracked working directory.
 func (s *Session) NotifyDirectory(path string) {
 	if s.Worker != nil {
-		_ = s.Worker.NotifyDirectory(path)
+		go func(w WorkerHandle, p string) {
+			_ = w.NotifyDirectory(p)
+		}(s.Worker, path)
 	}
 	if s.Tracker != nil {
 		s.Tracker.NotifyPath(path)
