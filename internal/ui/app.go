@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/darakcheeff/pac/internal/engine/keepassxc"
 	"github.com/darakcheeff/pac/internal/engine/pty"
 	"github.com/darakcheeff/pac/internal/engine/rdp"
 	"github.com/darakcheeff/pac/internal/engine/sftp"
@@ -43,7 +44,7 @@ import (
 var appIconBytes []byte
 
 // AppVersion represents the current application release/build version
-const AppVersion = "v1.1.8"
+const AppVersion = "v1.1.9"
 
 // AppWindow represents the primary application window
 type AppWindow struct {
@@ -497,7 +498,8 @@ func (app *AppWindow) applyTheme(theme string) {
 	}
 
 	if app.themeProvider != nil {
-		_ = app.themeProvider.LoadFromData(cssData)
+		stallCSS := "\n.pac-stall-badge { background-color: rgba(40, 32, 16, 0.88); color: #f8e45c; border: 1px solid #e5a50a; border-radius: 6px; padding: 4px 8px; }\n"
+		_ = app.themeProvider.LoadFromData(cssData + stallCSS)
 	}
 
 	if app.TabView != nil {
@@ -704,6 +706,22 @@ func NewAppWindow(store *storage.Store) (*AppWindow, error) {
 		metricsBar.SetVisible(true)
 	}
 
+	// Load saved terminal Regex highlight configuration
+	hlEnabled := false
+	if v, hErr := store.GetSetting("highlight_enabled"); hErr == nil && v == "1" {
+		hlEnabled = true
+	}
+	hlRaw, _ := store.GetSetting("highlight_rules_json")
+	session.SetGlobalHighlightConfig(hlEnabled, session.ParseHighlightRulesJSON(hlRaw))
+
+	// Load saved KeePassXC Browser Protocol association (if paired)
+	if kpAssoc, kpErr := keepassxc.LoadAssociation(store); kpErr == nil && kpAssoc != nil {
+		keepassxc.SetRuntimeAssociation(kpAssoc)
+	}
+
+	// Start Linux AF_NETLINK network monitor (preserves TCP sessions when same IP returns)
+	app.initNetworkMonitor()
+
 	// Periodic auto-save of active session state (every 4 minutes, saving only changed delta)
 	go func() {
 		ticker := time.NewTicker(4 * time.Minute)
@@ -860,6 +878,24 @@ func (app *AppWindow) setupMenuAndToolbar() {
 	})
 	app.ToolBar.Insert(btnMetrics, -1)
 
+	// 7c. Regex Highlight Rules
+	btnHighlight, _ := gtk.ToolButtonNew(nil, i18n.T("Подсветка", "Highlight"))
+	btnHighlight.SetIconName("format-text-bold-symbolic")
+	btnHighlight.SetTooltipText(i18n.T("Настроить подсветку текста в терминале (Regex)", "Configure terminal regex text highlighting"))
+	btnHighlight.Connect("clicked", func() {
+		dialogs.ShowHighlightRulesDialog(app.Window, app.store, func(enabled bool, rules []session.HighlightRule) {
+			for _, s := range app.manager.GetAll() {
+				s.SetHighlightConfig(enabled, rules)
+				if s.Worker != nil {
+					go func(w session.WorkerHandle) {
+						_ = w.SetHighlightConfig(enabled, rules)
+					}(s.Worker)
+				}
+			}
+		})
+	})
+	app.ToolBar.Insert(btnHighlight, -1)
+
 	// 8. Import from Ásbrú / PAC
 	btnImport, _ := gtk.ToolButtonNew(nil, i18n.T("Импорт из Ásbrú / PAC", "Import from Ásbrú / PAC"))
 	btnImport.SetIconName("document-open-symbolic")
@@ -919,6 +955,14 @@ func (app *AppWindow) ToggleNotesPanel() {
 func (app *AppWindow) setupSignals() {
 	app.HostTree.OnConnectHost = func(host *storage.Host) {
 		app.ConnectToHost(host)
+	}
+
+	app.HostTree.OnOpenBrowserTunnel = func(host *storage.Host) {
+		app.OpenBrowserViaTunnel(host)
+	}
+
+	app.HostTree.OnManageMCP = func(targetType, targetID, targetName string) {
+		app.ShowMCPGrantDialog(targetType, targetID, targetName)
 	}
 
 	app.HostTree.OnEditHost = func(host *storage.Host) {
@@ -1119,6 +1163,7 @@ func (app *AppWindow) setupSignals() {
 			}
 			app.manager.Unregister(sess.ID)
 			app.SFTPPanel.RemoveSession(sess.ID)
+			app.unwireSessionHealth(sess.ID)
 			if app.settings.AutoRestoreSessions {
 				app.SaveAllSessionState()
 			}
@@ -1127,6 +1172,18 @@ func (app *AppWindow) setupSignals() {
 
 	app.TabView.OnSplitRequested = func(sess *session.Session, vertical bool) {
 		app.handleSplit(sess, vertical)
+	}
+
+	app.TabView.OnSplitWithHostRequested = func(tab *TabItem, host *storage.Host, vertical bool) {
+		if host != nil {
+			app.handleSplitWithHost(tab, host, vertical)
+		} else {
+			app.ShowSplitHostPickerDialog(tab, vertical)
+		}
+	}
+
+	app.TabView.OnOpenBrowserTunnel = func(host *storage.Host) {
+		app.OpenBrowserViaTunnel(host)
 	}
 
 	app.TabView.OnDuplicateRequested = func(sess *session.Session) {
@@ -1407,6 +1464,8 @@ func (app *AppWindow) handleSplit(sess *session.Session, vertical bool) {
 			app.manager.Register(newSess)
 			app.TabView.UpdateSessionForTerminal(term, newSess)
 			app.setupSessionDirectorySync(newSess, term)
+			app.wireSessionHealth(newSess)
+			app.wireSessionCommandEvents(newSess)
 
 			// Propagate window resize to PTY and remote SSH
 			term.OnResize = func(rows, cols int) {
@@ -1539,6 +1598,8 @@ func (app *AppWindow) ConnectToHost(host *storage.Host) {
 			app.manager.Register(sess)
 			app.TabView.UpdateSessionForTerminal(term, sess)
 			app.setupSessionDirectorySync(sess, term)
+			app.wireSessionHealth(sess)
+			app.wireSessionCommandEvents(sess)
 
 			// Propagate window resize to PTY and remote SSH
 			term.OnResize = func(rows, cols int) {
@@ -1870,6 +1931,9 @@ func (app *AppWindow) RestoreSavedSessions() {
 
 		tabItem, _ := app.TabView.AddTab(placeholder, term)
 		tabItem.TargetTabIndex = targetTabIndex
+		if savedState.IsPinned {
+			app.TabView.SetTabPinned(tabItem, true)
+		}
 		app.NotesPanel.LoadSessionNotes(placeholder)
 
 		// Sort split children by PaneIndex so parent panes exist before their children
@@ -1906,6 +1970,8 @@ func (app *AppWindow) RestoreSavedSessions() {
 				app.manager.Register(sess)
 				app.TabView.UpdateSessionForTerminal(t, sess)
 				app.setupSessionDirectorySync(sess, t)
+				app.wireSessionHealth(sess)
+				app.wireSessionCommandEvents(sess)
 
 				t.OnResize = func(rows, cols int) {
 					sess.Resize(rows, cols)
@@ -1959,9 +2025,9 @@ func (app *AppWindow) RestoreSavedSessions() {
 	// Seed delta caches from restored database rows and clear initial dirty/unread flags
 	app.lastSavedMu.Lock()
 	for _, st := range savedSessions {
-		metaKey := fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s|%s|%s|%s",
+		metaKey := fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s|%s|%s|%s|%v",
 			st.HostID, st.Title, st.Protocol, st.TabIndex, st.PaneIndex,
-			st.SplitParentID, st.SplitDirection, st.WorkingDir, st.Notes, st.HostSnapshot)
+			st.SplitParentID, st.SplitDirection, st.WorkingDir, st.Notes, st.HostSnapshot, st.IsPinned)
 		app.lastSavedPaneMeta[st.ID] = metaKey
 		scrollSum := sha256.Sum256([]byte(st.ScrollbackDump))
 		app.lastSavedPaneScroll[st.ID] = hex.EncodeToString(scrollSum[:])
@@ -2077,6 +2143,8 @@ func (app *AppWindow) restoreSplitPane(tabItem *TabItem, st storage.SavedSession
 			app.manager.Register(sess)
 			app.TabView.UpdateSessionForTerminal(term, sess)
 			app.setupSessionDirectorySync(sess, term)
+			app.wireSessionHealth(sess)
+			app.wireSessionCommandEvents(sess)
 
 			term.OnResize = func(rows, cols int) {
 				sess.Resize(rows, cols)
@@ -2242,10 +2310,11 @@ func (app *AppWindow) collectPaneSnapshots(forceAllContent bool) ([]rawPaneSnaps
 				Notes:          s.Notes,
 				SavedAt:        time.Now(),
 				HostSnapshot:   hostSnapshot,
+				IsPinned:       item.IsPinned,
 			}
-			metaKey := fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s|%s|%s|%s",
+			metaKey := fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s|%s|%s|%s|%v",
 				st.HostID, st.Title, st.Protocol, st.TabIndex, st.PaneIndex,
-				st.SplitParentID, st.SplitDirection, st.WorkingDir, st.Notes, st.HostSnapshot)
+				st.SplitParentID, st.SplitDirection, st.WorkingDir, st.Notes, st.HostSnapshot, st.IsPinned)
 
 			snapshots = append(snapshots, rawPaneSnapshot{
 				state:         st,
@@ -2383,6 +2452,7 @@ func (app *AppWindow) sendWakeOnLANIfEnabled(host *storage.Host) {
 // Quit saves session states and exits cleanly
 func (app *AppWindow) Quit() {
 	log.Printf("[APP] Application quit requested. Active sessions: %d", len(app.manager.GetAll()))
+	app.stopNetworkMonitor()
 	if app.MetricsBar != nil {
 		app.MetricsBar.Close()
 	}
@@ -2472,7 +2542,10 @@ func (app *AppWindow) setSessionDisconnected(sess *session.Session, term *vte.Te
 				app.manager.Register(newSess)
 
 				app.TabView.UpdateSessionForTerminal(term, newSess)
+				app.TabView.SetSessionStalled(newSess, false, "")
 				app.setupSessionDirectorySync(newSess, term)
+				app.wireSessionHealth(newSess)
+				app.wireSessionCommandEvents(newSess)
 
 				term.OnResize = func(rows, cols int) {
 					newSess.Resize(rows, cols)

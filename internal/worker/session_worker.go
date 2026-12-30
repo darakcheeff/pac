@@ -63,6 +63,11 @@ func RunSessionWorker(in io.Reader, out io.Writer, ptySlave *os.File) (retErr er
 	hostCfg := *startCmd.Host
 	hostCfg.AutoSFTP = false
 
+	// Apply initial highlight config sent by parent
+	if startCmd.HighlightEnabled && len(startCmd.HighlightRules) > 0 {
+		session.SetGlobalHighlightConfig(true, startCmd.HighlightRules)
+	}
+
 	sess, err := session.StartSessionWithBridge(ctx, &hostCfg, startCmd.Title, startCmd.LogsDir, bridge, nil)
 	if err != nil {
 		_ = enc.Send(Event{Type: EvtError, Error: err.Error()})
@@ -86,6 +91,16 @@ func RunSessionWorker(in io.Reader, out io.Writer, ptySlave *os.File) (retErr er
 
 	sess.OnDirectoryChanged = func(path string) {
 		_ = enc.Send(Event{Type: EvtDirChanged, Path: path})
+	}
+	sess.OnHealthChanged = func(stalled bool, reason string) {
+		if stalled {
+			_ = enc.Send(Event{Type: EvtStall, Reason: reason})
+		} else {
+			_ = enc.Send(Event{Type: EvtRecovered})
+		}
+	}
+	sess.OnCommandFinished = func(exitCode int) {
+		_ = enc.Send(Event{Type: EvtCmdDone, ExitCode: exitCode})
 	}
 	sess.OnExit = func(exitErr error) {
 		errStr := ""
@@ -134,6 +149,8 @@ func RunSessionWorker(in io.Reader, out io.Writer, ptySlave *os.File) (retErr er
 				}
 			case CmdNotifyDir:
 				sess.NotifyDirectory(cmd.Path)
+			case CmdHighlight:
+				sess.SetHighlightConfig(cmd.HighlightEnabled, cmd.HighlightRules)
 			case CmdPing:
 				_ = enc.Send(Event{Type: EvtPong})
 			case CmdClose:

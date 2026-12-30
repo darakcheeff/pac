@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/darakcheeff/pac/internal/engine/cloudflare"
+	"github.com/darakcheeff/pac/internal/engine/keepassxc"
+	"github.com/darakcheeff/pac/internal/engine/netmon"
 	"github.com/darakcheeff/pac/internal/engine/pty"
 	"github.com/darakcheeff/pac/internal/storage"
 	"golang.org/x/crypto/ssh"
@@ -33,7 +35,11 @@ type SSHSession struct {
 	keepAliveInterval time.Duration
 	keepAliveCountMax int
 	isROSSSH          bool
+	localIP           string
+	remoteHost        string
+	sessionID         string
 	OnExit            func(err error)
+	OnHealthChanged   func(stalled bool, reason string)
 }
 
 // ConnectSSH establishes SSH connection based on host profile
@@ -45,6 +51,25 @@ func ConnectSSH(ctx context.Context, host *storage.Host, bridge *pty.PTYBridge, 
 func DialSSH(ctx context.Context, host *storage.Host, jumpClient *ssh.Client) (*ssh.Client, agent.ExtendedAgent, error) {
 	authMethods := []ssh.AuthMethod{}
 	var agentClient agent.ExtendedAgent
+
+	effectiveUser := host.Username
+	effectivePass := host.Password
+
+	// 0. KeePassXC Browser Protocol lookup (if enabled for this host)
+	if host.UseKeePassXC {
+		assoc := keepassxc.GetRuntimeAssociation()
+		if kUser, kPass, kErr := keepassxc.LookupHostCredentials(assoc, host); kErr == nil {
+			if kUser != "" && effectiveUser == "" {
+				effectiveUser = kUser
+			}
+			if kPass != "" {
+				effectivePass = kPass
+			}
+			log.Printf("[SSH] Loaded credentials from KeePassXC for %s (user=%s)", host.Name, effectiveUser)
+		} else {
+			log.Printf("[SSH] KeePassXC lookup failed for %s: %v", host.Name, kErr)
+		}
+	}
 
 	// 1. Private Key (explicit file) — always tried FIRST when specified,
 	//    so it takes priority over any SSH agent keys.
@@ -85,24 +110,24 @@ func DialSSH(ctx context.Context, host *storage.Host, jumpClient *ssh.Client) (*
 		}
 	}
 
-	// 2. SSH Agent (with KeePassXC / OpenSSH agent socket autodetection)
+	// 2. SSH Agent (with KeePassXC / OpenSSH agent socket autodetection and optional SHA-256 key pinning)
 	//    Added AFTER explicit key so it doesn't exhaust server's MaxAuthTries first.
 	if sock := getSSHAgentSocket(); sock != "" {
 		if conn, err := net.Dial("unix", sock); err == nil {
 			agentClient = agent.NewClient(conn)
-			authMethods = append(authMethods, ssh.PublicKeysCallback(agentClient.Signers))
+			authMethods = append(authMethods, ssh.PublicKeysCallback(PinnedAgentSigners(agentClient, host.SSHAgentKeyFingerprint)))
 		}
 	}
 
 	// 3. Password
-	if host.Password != "" {
-		authMethods = append(authMethods, ssh.Password(host.Password))
+	if effectivePass != "" {
+		authMethods = append(authMethods, ssh.Password(effectivePass))
 		// Also add keyboard-interactive fallback
 		authMethods = append(authMethods, ssh.KeyboardInteractive(
 			func(user, instruction string, questions []string, echos []bool) (answers []string, err error) {
 				answers = make([]string, len(questions))
 				for i := range questions {
-					answers[i] = host.Password
+					answers[i] = effectivePass
 				}
 				return answers, nil
 			},
@@ -114,7 +139,7 @@ func DialSSH(ctx context.Context, host *storage.Host, jumpClient *ssh.Client) (*
 	}
 
 	config := &ssh.ClientConfig{
-		User:            host.Username,
+		User:            effectiveUser,
 		Auth:            authMethods,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         10 * time.Second,
@@ -216,8 +241,8 @@ func ConnectSSHWithOutput(ctx context.Context, host *storage.Host, bridge *pty.P
 		}
 	}
 
-	// SSH Agent Forwarding (KeePassXC / ssh-agent forwarding)
-	if agentClient != nil {
+	// SSH Agent Forwarding (explicit opt-in per host so untrusted servers never receive agent socket unexpectedly)
+	if agentClient != nil && host.SSHAgentForwarding {
 		_ = agent.ForwardToAgent(client, agentClient)
 		_ = agent.RequestAgentForwarding(session)
 	}
@@ -265,6 +290,15 @@ func ConnectSSHWithOutput(ctx context.Context, host *storage.Host, bridge *pty.P
 		log.Printf("[SSH] Detected MikroTik RouterOS (%s); skipping application-level keepalive to avoid SSH_MSG_UNIMPLEMENTED disconnects (TCP keepalive is active)", serverVer)
 	}
 
+	localIP := ""
+	if la := client.LocalAddr(); la != nil {
+		if h, _, err := net.SplitHostPort(la.String()); err == nil {
+			localIP = h
+		} else {
+			localIP = la.String()
+		}
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	s := &SSHSession{
 		client:            client,
@@ -276,7 +310,11 @@ func ConnectSSHWithOutput(ctx context.Context, host *storage.Host, bridge *pty.P
 		keepAliveInterval: keepAliveDur,
 		keepAliveCountMax: keepAliveMax,
 		isROSSSH:          isROSSSH,
+		localIP:           localIP,
+		remoteHost:        host.Host,
+		sessionID:         fmt.Sprintf("ssh-%d", time.Now().UnixNano()),
 	}
+	netmon.Default().ReportHealthy(s.sessionID, s.remoteHost)
 
 	// Monitor remote session exit
 	go func() {
@@ -348,6 +386,7 @@ func (s *SSHSession) Close() error {
 	s.mu.Unlock()
 
 	cancel()
+	netmon.Default().RemoveSession(s.sessionID)
 	if fwdMgr != nil {
 		fwdMgr.Close()
 	}
@@ -376,6 +415,16 @@ func (s *SSHSession) keepAliveLoop() {
 	}
 
 	missed := 0
+	wasStalled := false
+	notifyHealth := func(stalled bool, reason string) {
+		s.mu.Lock()
+		cb := s.OnHealthChanged
+		s.mu.Unlock()
+		if cb != nil {
+			cb(stalled, reason)
+		}
+	}
+
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -410,15 +459,45 @@ func (s *SSHSession) keepAliveLoop() {
 			}
 
 			if err != nil {
-				missed++
-				log.Printf("[SSH] Keepalive missed (%d/%d): %v", missed, s.keepAliveCountMax, err)
-				if s.keepAliveCountMax > 0 && missed >= s.keepAliveCountMax {
-					log.Printf("[SSH] Keepalive max missed reached (%d), closing session", missed)
+				netmon.Default().ReportStalled(s.sessionID, s.remoteHost)
+				netState := netmon.Default().EvaluateForSession(s.sessionID, s.localIP, s.remoteHost)
+
+				switch netState {
+				case netmon.StateWaitingNetwork:
+					// Local link or first-hop gateway is down: preserve TCP socket so
+					// session survives seamlessly if network returns with the same IP.
+					if !wasStalled {
+						log.Printf("[SSH] Network/first-hop unavailable for %s; pausing keepalive drop to preserve TCP session", s.remoteHost)
+					}
+					wasStalled = true
+					notifyHealth(true, "waiting_network")
+
+				case netmon.StateLocalIPChanged:
+					log.Printf("[SSH] Local IP %s changed for %s; closing stale TCP session", s.localIP, s.remoteHost)
+					wasStalled = true
+					notifyHealth(true, "ip_changed")
 					_ = s.Close()
 					return
+
+				default:
+					missed++
+					wasStalled = true
+					notifyHealth(true, "host_unresponsive")
+					log.Printf("[SSH] Keepalive missed (%d/%d) for %s: %v", missed, s.keepAliveCountMax, s.remoteHost, err)
+					if s.keepAliveCountMax > 0 && missed >= s.keepAliveCountMax {
+						log.Printf("[SSH] Keepalive max missed reached (%d), closing session", missed)
+						_ = s.Close()
+						return
+					}
 				}
 			} else {
 				missed = 0
+				netmon.Default().ReportHealthy(s.sessionID, s.remoteHost)
+				if wasStalled {
+					wasStalled = false
+					log.Printf("[SSH] Connection recovered for %s without reconnect", s.remoteHost)
+					notifyHealth(false, "")
+				}
 			}
 		}
 	}

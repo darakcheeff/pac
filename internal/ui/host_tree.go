@@ -23,21 +23,26 @@ const (
 
 // HostTree represents the left-side host and folder navigation tree
 type HostTree struct {
-	Box           *gtk.Box
-	TreeView      *gtk.TreeView
-	TreeStore     *gtk.TreeStore
-	store         *storage.Store
-	OnConnectHost func(host *storage.Host)
-	OnWakeHost    func(host *storage.Host)
-	OnEditHost    func(host *storage.Host)
-	OnDeleteHost  func(hostID string)
-	OnAddHost     func(parentGroupID string)
-	OnAddGroup    func(parentGroupID string)
-	OnRenameGroup func(groupID string)
-	OnRenameHost  func(hostID string)
-	OnImportOld   func()
+	Box                 *gtk.Box
+	SearchBar           *HostSearchBar
+	TreeView            *gtk.TreeView
+	TreeStore           *gtk.TreeStore
+	store               *storage.Store
+	OnConnectHost       func(host *storage.Host)
+	OnWakeHost          func(host *storage.Host)
+	OnOpenBrowserTunnel func(host *storage.Host)
+	OnManageMCP         func(targetType, targetID, targetName string)
+	OnEditHost          func(host *storage.Host)
+	OnDeleteHost        func(hostID string)
+	OnAddHost           func(parentGroupID string)
+	OnAddGroup          func(parentGroupID string)
+	OnRenameGroup       func(groupID string)
+	OnRenameHost        func(hostID string)
+	OnImportOld         func()
 
 	collapsedGroups map[string]bool
+	cachedGroups    []storage.Group
+	cachedEntries   []hostSearchEntry
 	isReloading     bool
 }
 
@@ -92,6 +97,13 @@ func NewHostTree(store *storage.Store) (*HostTree, error) {
 		store:           store,
 		collapsedGroups: make(map[string]bool),
 	}
+
+	// Debounced host search bar with protocol/tag filters and history
+	ht.SearchBar = NewHostSearchBar(store, func() {
+		ht.applyFilter()
+	})
+	box.PackStart(ht.SearchBar.Box, false, false, 0)
+	box.ReorderChild(ht.SearchBar.Box, 0)
 
 	if val, err := store.GetSetting("tree_collapsed_groups"); err == nil && val != "" {
 		_ = json.Unmarshal([]byte(val), &ht.collapsedGroups)
@@ -341,15 +353,8 @@ func (ht *HostTree) saveCollapsedState() {
 	}
 }
 
-// Reload populates the tree from database
+// Reload loads groups and hosts from database, refreshes the cached search index, and repopulates the tree.
 func (ht *HostTree) Reload() {
-	ht.isReloading = true
-	defer func() {
-		ht.isReloading = false
-	}()
-
-	ht.TreeStore.Clear()
-
 	groups, err := ht.store.GetAllGroups()
 	if err != nil {
 		return
@@ -357,6 +362,73 @@ func (ht *HostTree) Reload() {
 	hosts, err := ht.store.GetAllHosts()
 	if err != nil {
 		return
+	}
+
+	entries := make([]hostSearchEntry, len(hosts))
+	for i, h := range hosts {
+		entries[i] = BuildHostSearchEntry(h)
+	}
+	ht.cachedGroups = groups
+	ht.cachedEntries = entries
+
+	if ht.SearchBar != nil {
+		ht.SearchBar.RefreshAvailableTags(entries)
+	}
+	ht.applyFilter()
+}
+
+// applyFilter rebuilds the visible TreeStore from cached in-memory groups/hosts without hitting SQLite.
+func (ht *HostTree) applyFilter() {
+	ht.isReloading = true
+	defer func() {
+		ht.isReloading = false
+	}()
+
+	ht.TreeStore.Clear()
+
+	query := ""
+	protoFilter := "all"
+	tagFilter := "all"
+	filterActive := false
+	if ht.SearchBar != nil {
+		query = ht.SearchBar.Query()
+		protoFilter = ht.SearchBar.ProtocolFilter()
+		tagFilter = ht.SearchBar.TagFilter()
+		filterActive = ht.SearchBar.IsActive()
+	}
+
+	var matchedHosts []storage.Host
+	for _, e := range ht.cachedEntries {
+		if !filterActive || MatchesHostFilter(e, query, protoFilter, tagFilter) {
+			matchedHosts = append(matchedHosts, e.Host)
+		}
+	}
+
+	// When filtering, keep only groups that contain at least one matching host (or their ancestors)
+	var visibleGroupSet map[string]bool
+	if filterActive {
+		visibleGroupSet = make(map[string]bool)
+		parentByID := make(map[string]string, len(ht.cachedGroups))
+		for _, g := range ht.cachedGroups {
+			parentByID[g.ID] = g.ParentID
+		}
+		for _, h := range matchedHosts {
+			gid := h.GroupID
+			if gid == "" {
+				gid = "root"
+			}
+			for gid != "" {
+				if visibleGroupSet[gid] {
+					break
+				}
+				visibleGroupSet[gid] = true
+				if gid == "root" {
+					break
+				}
+				gid = parentByID[gid]
+			}
+		}
+		visibleGroupSet["root"] = true
 	}
 
 	groupMap := make(map[string]*gtk.TreeIter)
@@ -380,8 +452,13 @@ func (ht *HostTree) Reload() {
 	}
 
 	// Multi-pass group insertion to handle arbitrary nesting depth
-	remaining := make([]storage.Group, len(groups))
-	copy(remaining, groups)
+	var remaining []storage.Group
+	for _, g := range ht.cachedGroups {
+		if filterActive && !visibleGroupSet[g.ID] {
+			continue
+		}
+		remaining = append(remaining, g)
+	}
 
 	for len(remaining) > 0 {
 		var nextRemaining []storage.Group
@@ -417,7 +494,7 @@ func (ht *HostTree) Reload() {
 	}
 
 	// Add hosts
-	for _, h := range hosts {
+	for _, h := range matchedHosts {
 		parentIter := groupMap[h.GroupID]
 		if parentIter == nil {
 			parentIter = groupMap["root"]
@@ -436,10 +513,17 @@ func (ht *HostTree) Reload() {
 			icon = "media-flash"
 		case storage.ProtoLocal:
 			icon = "utilities-terminal"
+		case storage.ProtoRDP, storage.ProtoVNC:
+			icon = "video-display"
+		}
+
+		displayName := h.Name
+		if strings.TrimSpace(h.Tags) != "" {
+			displayName = fmt.Sprintf("%s  [%s]", h.Name, strings.TrimSpace(h.Tags))
 		}
 
 		_ = ht.TreeStore.SetValue(iter, ColID, h.ID)
-		_ = ht.TreeStore.SetValue(iter, ColName, h.Name)
+		_ = ht.TreeStore.SetValue(iter, ColName, displayName)
 		_ = ht.TreeStore.SetValue(iter, ColIcon, icon)
 		_ = ht.TreeStore.SetValue(iter, ColType, "host")
 		_ = ht.TreeStore.SetValue(iter, ColProtocol, string(h.Protocol))
@@ -447,12 +531,14 @@ func (ht *HostTree) Reload() {
 
 	ht.TreeView.ExpandAll()
 
-	// Reapply collapsed state
-	for gid, collapsed := range ht.collapsedGroups {
-		if collapsed {
-			if iter, ok := groupMap[gid]; ok && iter != nil {
-				if path, err := ht.TreeStore.GetPath(iter); err == nil && path != nil {
-					ht.TreeView.CollapseRow(path)
+	// Reapply collapsed state only when not actively filtering
+	if !filterActive {
+		for gid, collapsed := range ht.collapsedGroups {
+			if collapsed {
+				if iter, ok := groupMap[gid]; ok && iter != nil {
+					if path, err := ht.TreeStore.GetPath(iter); err == nil && path != nil {
+						ht.TreeView.CollapseRow(path)
+					}
 				}
 			}
 		}
@@ -620,6 +706,32 @@ func (ht *HostTree) showContextMenu(iter *gtk.TreeIter, eventTime uint32) {
 	selectedItems := ht.GetSelectedItems()
 	if len(selectedItems) > 1 {
 		menu, _ := gtk.MenuNew()
+
+		var selectedHostIDs []string
+		for _, it := range selectedItems {
+			if it.Type == "host" {
+				selectedHostIDs = append(selectedHostIDs, it.ID)
+			}
+		}
+		if len(selectedHostIDs) >= 2 {
+			mBulk, _ := gtk.MenuItemNewWithLabel(i18n.Tf("Массовое редактирование (%d хостов)...", "Bulk Edit (%d hosts)...", len(selectedHostIDs)))
+			mBulk.Connect("activate", func() {
+				var win *gtk.Window
+				if tl, err := ht.TreeView.GetToplevel(); err == nil {
+					if w, ok := tl.(*gtk.Window); ok {
+						win = w
+					}
+				}
+				ShowBulkEditHostsDialog(win, ht.store, selectedHostIDs, func() {
+					ht.Reload()
+				})
+			})
+			menu.Append(mBulk)
+
+			sep, _ := gtk.SeparatorMenuItemNew()
+			menu.Append(sep)
+		}
+
 		mDel, _ := gtk.MenuItemNewWithLabel(i18n.Tf("Удалить выбранные элементы (%d шт.) (Delete)", "Delete selected items (%d) (Delete)", len(selectedItems)))
 		mDel.Connect("activate", func() {
 			ht.DeleteSelected()
@@ -666,6 +778,24 @@ func (ht *HostTree) showContextMenu(iter *gtk.TreeIter, eventTime uint32) {
 				}
 			})
 			menu.Append(mWake)
+		}
+
+		if host.Protocol == storage.ProtoSSH {
+			mBrowser, _ := gtk.MenuItemNewWithLabel(i18n.T("🌐 Открыть браузер через туннель...", "🌐 Open Browser via Tunnel..."))
+			mBrowser.Connect("activate", func() {
+				if ht.OnOpenBrowserTunnel != nil {
+					ht.OnOpenBrowserTunnel(host)
+				}
+			})
+			menu.Append(mBrowser)
+
+			mMCP, _ := gtk.MenuItemNewWithLabel(i18n.T("🤖 MCP-доступ для AI-агента...", "🤖 MCP Access for AI Agent..."))
+			mMCP.Connect("activate", func() {
+				if ht.OnManageMCP != nil {
+					ht.OnManageMCP("host", host.ID, host.Name)
+				}
+			})
+			menu.Append(mMCP)
 		}
 
 		// Edit item
@@ -739,6 +869,18 @@ func (ht *HostTree) showContextMenu(iter *gtk.TreeIter, eventTime uint32) {
 		menu.Append(mImportOld)
 
 		if idStr != "root" {
+			groupName := idStr
+			if g, gErr := ht.store.GetGroup(idStr); gErr == nil && g != nil {
+				groupName = g.Name
+			}
+			mGroupMCP, _ := gtk.MenuItemNewWithLabel(i18n.T("🤖 MCP-доступ к папке для AI-агента...", "🤖 MCP Access for Folder (AI Agent)..."))
+			mGroupMCP.Connect("activate", func() {
+				if ht.OnManageMCP != nil {
+					ht.OnManageMCP("group", idStr, groupName)
+				}
+			})
+			menu.Append(mGroupMCP)
+
 			sep, _ := gtk.SeparatorMenuItemNew()
 			menu.Append(sep)
 

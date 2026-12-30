@@ -6,6 +6,7 @@ import (
 	"io"
 	"sync"
 
+	"github.com/darakcheeff/pac/internal/session"
 	"github.com/darakcheeff/pac/internal/storage"
 )
 
@@ -17,6 +18,7 @@ const (
 	CmdRecordStart = "record_start"
 	CmdRecordStop  = "record_stop"
 	CmdNotifyDir   = "notify_dir"
+	CmdHighlight   = "highlight"
 	CmdPing        = "ping"
 	CmdClose       = "close"
 )
@@ -30,32 +32,39 @@ const (
 	EvtFocusTracking = "focus_tracking"
 	EvtRecordStarted = "record_started"
 	EvtRecordStopped = "record_stopped"
+	EvtStall         = "stall"
+	EvtRecovered     = "recovered"
+	EvtCmdDone       = "cmd_done"
 	EvtError         = "error"
 	EvtPong          = "pong"
 )
 
 // Command is an NDJSON control message sent from parent to worker.
 type Command struct {
-	Type     string        `json:"type"`
-	Host     *storage.Host `json:"host,omitempty"`
-	Title    string        `json:"title,omitempty"`
-	LogsDir  string        `json:"logs_dir,omitempty"`
-	Rows     int           `json:"rows,omitempty"`
-	Cols     int           `json:"cols,omitempty"`
-	BaudRate int           `json:"baud_rate,omitempty"`
-	Dir      string        `json:"dir,omitempty"`
-	Path     string        `json:"path,omitempty"`
+	Type             string                  `json:"type"`
+	Host             *storage.Host           `json:"host,omitempty"`
+	Title            string                  `json:"title,omitempty"`
+	LogsDir          string                  `json:"logs_dir,omitempty"`
+	Rows             int                     `json:"rows,omitempty"`
+	Cols             int                     `json:"cols,omitempty"`
+	BaudRate         int                     `json:"baud_rate,omitempty"`
+	Dir              string                  `json:"dir,omitempty"`
+	Path             string                  `json:"path,omitempty"`
+	HighlightEnabled bool                    `json:"highlight_enabled,omitempty"`
+	HighlightRules   []session.HighlightRule `json:"highlight_rules,omitempty"`
 }
 
 // Event is an NDJSON event message sent from worker to parent.
 type Event struct {
-	Type    string `json:"type"`
-	ID      string `json:"id,omitempty"`
-	Error   string `json:"error,omitempty"`
-	Path    string `json:"path,omitempty"`
-	Target  string `json:"target,omitempty"`
-	Text    string `json:"text,omitempty"`
-	Enabled bool   `json:"enabled,omitempty"`
+	Type     string `json:"type"`
+	ID       string `json:"id,omitempty"`
+	Error    string `json:"error,omitempty"`
+	Path     string `json:"path,omitempty"`
+	Target   string `json:"target,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	ExitCode int    `json:"exit_code,omitempty"`
+	Enabled  bool   `json:"enabled,omitempty"`
 }
 
 // Encoder writes thread-safe NDJSON messages.

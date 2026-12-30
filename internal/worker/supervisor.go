@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/darakcheeff/pac/internal/session"
 	"github.com/darakcheeff/pac/internal/storage"
 )
 
@@ -29,6 +30,8 @@ type SessionProcess struct {
 	OnDirectoryChanged func(path string)
 	OnOSC52            func(target, text string)
 	OnRecordChanged    func(recording bool, path string)
+	OnHealthChanged    func(stalled bool, reason string)
+	OnCommandFinished  func(exitCode int)
 }
 
 // StartSessionProcess spawns a detached session worker process sharing ptySlave as fd 3.
@@ -72,14 +75,17 @@ func StartSessionProcess(ctx context.Context, host *storage.Host, title, logsDir
 		done:  make(chan struct{}),
 	}
 
+	hlEnabled, hlRules := session.GetGlobalHighlightConfig()
 	// Send initial start command
 	if err := sp.enc.Send(Command{
-		Type:    CmdStart,
-		Host:    host,
-		Title:   title,
-		LogsDir: logsDir,
-		Rows:    rows,
-		Cols:    cols,
+		Type:             CmdStart,
+		Host:             host,
+		Title:            title,
+		LogsDir:          logsDir,
+		Rows:             rows,
+		Cols:             cols,
+		HighlightEnabled: hlEnabled,
+		HighlightRules:   hlRules,
 	}); err != nil {
 		_ = sp.Close()
 		return nil, fmt.Errorf("failed to send start command to worker: %w", err)
@@ -154,6 +160,27 @@ func (sp *SessionProcess) readEvents(scanner bufioScanner) {
 			if cb != nil {
 				cb(false, evt.Path)
 			}
+		case EvtStall:
+			sp.mu.Lock()
+			cb := sp.OnHealthChanged
+			sp.mu.Unlock()
+			if cb != nil {
+				cb(true, evt.Reason)
+			}
+		case EvtRecovered:
+			sp.mu.Lock()
+			cb := sp.OnHealthChanged
+			sp.mu.Unlock()
+			if cb != nil {
+				cb(false, "")
+			}
+		case EvtCmdDone:
+			sp.mu.Lock()
+			cb := sp.OnCommandFinished
+			sp.mu.Unlock()
+			if cb != nil {
+				cb(evt.ExitCode)
+			}
 		case EvtExit:
 			reportedExit = true
 			if evt.Error != "" {
@@ -212,6 +239,10 @@ func (sp *SessionProcess) StopRecording() error {
 
 func (sp *SessionProcess) NotifyDirectory(path string) error {
 	return sp.send(Command{Type: CmdNotifyDir, Path: path})
+}
+
+func (sp *SessionProcess) SetHighlightConfig(enabled bool, rules []session.HighlightRule) error {
+	return sp.send(Command{Type: CmdHighlight, HighlightEnabled: enabled, HighlightRules: rules})
 }
 
 func (sp *SessionProcess) IsAlive() bool {

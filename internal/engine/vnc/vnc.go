@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/darakcheeff/pac/internal/engine/cloudflare"
+	"github.com/darakcheeff/pac/internal/engine/keepassxc"
 	"github.com/darakcheeff/pac/internal/storage"
 	cryptoSsh "golang.org/x/crypto/ssh"
 )
@@ -79,6 +80,17 @@ func fileExecutable(p string) bool {
 
 // ConnectVNC initiates a VNC session with optional SSH jump bastion tunnel and XEmbed socket
 func ConnectVNC(ctx context.Context, host *storage.Host, socketXID uint, jumpClient *cryptoSsh.Client) (*VNCSession, error) {
+	if host != nil && host.UseKeePassXC {
+		hCopy := *host
+		if _, p, kErr := keepassxc.LookupHostCredentials(keepassxc.GetRuntimeAssociation(), &hCopy); kErr == nil && p != "" {
+			hCopy.VNCPassword = p
+			hCopy.Password = p
+			log.Printf("[VNC] Loaded credentials from KeePassXC for %s", hCopy.Name)
+		} else if kErr != nil {
+			log.Printf("[VNC] KeePassXC lookup failed for %s: %v", hCopy.Name, kErr)
+		}
+		host = &hCopy
+	}
 	binPath, err := ResolveVNCBinary()
 	if err != nil {
 		return nil, err

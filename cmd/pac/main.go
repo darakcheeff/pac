@@ -10,7 +10,9 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/darakcheeff/pac/internal/engine/keepassxc"
 	"github.com/darakcheeff/pac/internal/instance"
+	"github.com/darakcheeff/pac/internal/mcp"
 	"github.com/darakcheeff/pac/internal/storage"
 	"github.com/darakcheeff/pac/internal/ui"
 	"github.com/darakcheeff/pac/internal/worker"
@@ -32,7 +34,28 @@ func main() {
 	dbPath := flag.String("db", "", "Path to SQLite database file")
 	connectTarget := flag.String("connect", "", "Host name or ID to connect to on startup")
 	workerMode := flag.String("worker", "", "Internal isolated worker mode (session)")
+	mcpMode := flag.Bool("mcp", false, "Run headless stdio MCP server for AI agents")
+	mcpGrant := flag.String("grant", "", "MCP grant ID (required with --mcp)")
 	flag.Parse()
+
+	if *mcpMode {
+		// Headless pure-Go MCP stdio server (no GTK/X11, works even when GUI is closed)
+		log.SetOutput(os.Stderr)
+		store, err := storage.NewStore(*dbPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[MCP] Failed to open database: %v\n", err)
+			os.Exit(1)
+		}
+		defer store.Close()
+		if kpAssoc, kpErr := keepassxc.LoadAssociation(store); kpErr == nil && kpAssoc != nil {
+			keepassxc.SetRuntimeAssociation(kpAssoc)
+		}
+		if err := mcp.RunStdioServer(store, *mcpGrant, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "[MCP] Server error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if *workerMode == "session" {
 		// Child process runs pure Go session driver without GTK/X11/single-instance lock.

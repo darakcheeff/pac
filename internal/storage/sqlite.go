@@ -191,11 +191,17 @@ func (s *Store) initSchema() error {
 	s.migrateColumn("saved_sessions", "working_dir", "TEXT")
 	s.migrateColumn("saved_sessions", "host_snapshot", "TEXT")
 	s.migrateColumn("saved_sessions", "pane_index", "INTEGER DEFAULT 0")
+	s.migrateColumn("saved_sessions", "is_pinned", "BOOLEAN DEFAULT 0")
 	s.migrateColumn("hosts", "notes", "TEXT")
+	s.migrateColumn("hosts", "tags", "TEXT DEFAULT ''")
 	s.migrateColumn("hosts", "proxy_jump_host", "TEXT")
 	s.migrateColumn("hosts", "port_forwards", "TEXT")
 	s.migrateColumn("hosts", "ssh_keepalive_interval", "INTEGER DEFAULT 15")
 	s.migrateColumn("hosts", "ssh_keepalive_count_max", "INTEGER DEFAULT 3")
+	s.migrateColumn("hosts", "ssh_agent_key_fp", "TEXT DEFAULT ''")
+	s.migrateColumn("hosts", "ssh_agent_forwarding", "BOOLEAN DEFAULT 0")
+	s.migrateColumn("hosts", "use_keepassxc", "BOOLEAN DEFAULT 0")
+	s.migrateColumn("hosts", "keepassxc_url", "TEXT DEFAULT ''")
 	s.migrateColumn("hosts", "wol_enabled", "BOOLEAN DEFAULT 0")
 	s.migrateColumn("hosts", "wol_mac", "TEXT DEFAULT ''")
 	s.migrateColumn("hosts", "wol_broadcast", "TEXT DEFAULT '255.255.255.255'")
@@ -316,9 +322,10 @@ func (s *Store) DeleteGroup(id string) error {
 
 // --- Hosts CRUD ---
 
-const hostSelectCols = `id, COALESCE(group_id, 'root'), name, COALESCE(description, ''), protocol, COALESCE(host, ''), COALESCE(port, 22), COALESCE(username, ''), COALESCE(auth_method, 'password'),
+const hostSelectCols = `id, COALESCE(group_id, 'root'), name, COALESCE(description, ''), COALESCE(tags, ''), protocol, COALESCE(host, ''), COALESCE(port, 22), COALESCE(username, ''), COALESCE(auth_method, 'password'),
 	COALESCE(password, ''), COALESCE(key_path, ''), COALESCE(key_pass, ''), COALESCE(x11_forwarding, 0), COALESCE(proxy_jump_host, ''), COALESCE(port_forwards, '[]'), COALESCE(auto_sftp, 1),
 	COALESCE(ssh_keepalive_interval, 15), COALESCE(ssh_keepalive_count_max, 3),
+	COALESCE(ssh_agent_key_fp, ''), COALESCE(ssh_agent_forwarding, 0), COALESCE(use_keepassxc, 0), COALESCE(keepassxc_url, ''),
 	COALESCE(wol_enabled, 0), COALESCE(wol_mac, ''), COALESCE(wol_broadcast, '255.255.255.255'), COALESCE(wol_delay, 0),
 	COALESCE(cloudflare_enabled, 0), COALESCE(cloudflare_access_id, ''), COALESCE(cloudflare_access_secret, ''),
 	COALESCE(serial_port, ''), COALESCE(serial_baud_rate, 115200), COALESCE(serial_data_bits, 8), COALESCE(serial_stop_bits, 1), COALESCE(serial_parity, 'N'), COALESCE(serial_auto_baud, 0),
@@ -346,9 +353,10 @@ func (s *Store) GetAllHosts() ([]Host, error) {
 		var h Host
 		var portForwardsJSON string
 		err := rows.Scan(
-			&h.ID, &h.GroupID, &h.Name, &h.Description, &h.Protocol, &h.Host, &h.Port, &h.Username, &h.AuthMethod,
+			&h.ID, &h.GroupID, &h.Name, &h.Description, &h.Tags, &h.Protocol, &h.Host, &h.Port, &h.Username, &h.AuthMethod,
 			&h.Password, &h.KeyPath, &h.KeyPass, &h.X11Forwarding, &h.ProxyJumpHost, &portForwardsJSON, &h.AutoSFTP,
 			&h.SSHKeepAliveInterval, &h.SSHKeepAliveCountMax,
+			&h.SSHAgentKeyFingerprint, &h.SSHAgentForwarding, &h.UseKeePassXC, &h.KeePassXCURL,
 			&h.WoLEnabled, &h.WoLMAC, &h.WoLBroadcast, &h.WoLDelay,
 			&h.CloudflareEnabled, &h.CloudflareAccessID, &h.CloudflareAccessSecret,
 			&h.SerialPort, &h.SerialBaudRate, &h.SerialDataBits, &h.SerialStopBits, &h.SerialParity, &h.SerialAutoBaud,
@@ -377,9 +385,10 @@ func (s *Store) GetHost(id string) (*Host, error) {
 	row := s.db.QueryRow("SELECT " + hostSelectCols + " FROM hosts WHERE id = ?", id)
 
 	err := row.Scan(
-		&h.ID, &h.GroupID, &h.Name, &h.Description, &h.Protocol, &h.Host, &h.Port, &h.Username, &h.AuthMethod,
+		&h.ID, &h.GroupID, &h.Name, &h.Description, &h.Tags, &h.Protocol, &h.Host, &h.Port, &h.Username, &h.AuthMethod,
 		&h.Password, &h.KeyPath, &h.KeyPass, &h.X11Forwarding, &h.ProxyJumpHost, &portForwardsJSON, &h.AutoSFTP,
 		&h.SSHKeepAliveInterval, &h.SSHKeepAliveCountMax,
+			&h.SSHAgentKeyFingerprint, &h.SSHAgentForwarding, &h.UseKeePassXC, &h.KeePassXCURL,
 		&h.WoLEnabled, &h.WoLMAC, &h.WoLBroadcast, &h.WoLDelay,
 		&h.CloudflareEnabled, &h.CloudflareAccessID, &h.CloudflareAccessSecret,
 		&h.SerialPort, &h.SerialBaudRate, &h.SerialDataBits, &h.SerialStopBits, &h.SerialParity, &h.SerialAutoBaud,
@@ -419,9 +428,10 @@ func (s *Store) SaveHost(h *Host) error {
 	}
 
 	query := `INSERT INTO hosts (
-		id, group_id, name, description, protocol, host, port, username, auth_method,
+		id, group_id, name, description, tags, protocol, host, port, username, auth_method,
 		password, key_path, key_pass, x11_forwarding, proxy_jump_host, port_forwards, auto_sftp,
 		ssh_keepalive_interval, ssh_keepalive_count_max,
+		ssh_agent_key_fp, ssh_agent_forwarding, use_keepassxc, keepassxc_url,
 		wol_enabled, wol_mac, wol_broadcast, wol_delay,
 		cloudflare_enabled, cloudflare_access_id, cloudflare_access_secret,
 		serial_port, serial_baud_rate, serial_data_bits, serial_stop_bits, serial_parity, serial_auto_baud,
@@ -431,11 +441,12 @@ func (s *Store) SaveHost(h *Host) error {
 		vnc_port, vnc_password, vnc_embedded, vnc_view_only, vnc_shared, vnc_scale, vnc_quality, vnc_compression, vnc_encoding,
 		terminal_type, font_name, color_scheme, scrollback_lines, enable_logging, log_path_format,
 		log_clean_ansi, restore_history, notes, sort_order, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
 		group_id = excluded.group_id,
 		name = excluded.name,
 		description = excluded.description,
+		tags = excluded.tags,
 		protocol = excluded.protocol,
 		host = excluded.host,
 		port = excluded.port,
@@ -450,6 +461,10 @@ func (s *Store) SaveHost(h *Host) error {
 		auto_sftp = excluded.auto_sftp,
 		ssh_keepalive_interval = excluded.ssh_keepalive_interval,
 		ssh_keepalive_count_max = excluded.ssh_keepalive_count_max,
+		ssh_agent_key_fp = excluded.ssh_agent_key_fp,
+		ssh_agent_forwarding = excluded.ssh_agent_forwarding,
+		use_keepassxc = excluded.use_keepassxc,
+		keepassxc_url = excluded.keepassxc_url,
 		wol_enabled = excluded.wol_enabled,
 		wol_mac = excluded.wol_mac,
 		wol_broadcast = excluded.wol_broadcast,
@@ -500,9 +515,10 @@ func (s *Store) SaveHost(h *Host) error {
 		updated_at = excluded.updated_at`
 
 	_, err := s.db.Exec(query,
-		h.ID, h.GroupID, h.Name, h.Description, h.Protocol, h.Host, h.Port, h.Username, h.AuthMethod,
+		h.ID, h.GroupID, h.Name, h.Description, h.Tags, h.Protocol, h.Host, h.Port, h.Username, h.AuthMethod,
 		h.Password, h.KeyPath, h.KeyPass, h.X11Forwarding, h.ProxyJumpHost, string(portForwardsJSON), h.AutoSFTP,
 		kaInterval, kaCount,
+		h.SSHAgentKeyFingerprint, h.SSHAgentForwarding, h.UseKeePassXC, h.KeePassXCURL,
 		h.WoLEnabled, h.WoLMAC, h.WoLBroadcast, h.WoLDelay,
 		h.CloudflareEnabled, h.CloudflareAccessID, h.CloudflareAccessSecret,
 		h.SerialPort, h.SerialBaudRate, h.SerialDataBits, h.SerialStopBits, h.SerialParity, h.SerialAutoBaud,
@@ -574,7 +590,8 @@ func (s *Store) GetSavedSessions() ([]SavedSessionState, error) {
 		COALESCE(notes, ''),
 		saved_at,
 		COALESCE(host_snapshot, ''),
-		COALESCE(pane_index, 0)
+		COALESCE(pane_index, 0),
+		COALESCE(is_pinned, 0)
 		FROM saved_sessions ORDER BY tab_index, pane_index, rowid`)
 	if err != nil {
 		log.Printf("[DB] ERROR querying saved_sessions: %v", err)
@@ -591,6 +608,7 @@ func (s *Store) GetSavedSessions() ([]SavedSessionState, error) {
 			&state.ScrollbackDump, &state.Notes, &state.SavedAt,
 			&state.HostSnapshot,
 			&state.PaneIndex,
+			&state.IsPinned,
 		); err != nil {
 			log.Printf("[DB] ERROR scanning saved_sessions row: %v", err)
 			return nil, err
@@ -617,8 +635,8 @@ func (s *Store) SaveActiveSessions(states []SavedSessionState) error {
 
 	stmt, err := tx.Prepare(`INSERT INTO saved_sessions (
 		id, host_id, title, protocol, tab_index, split_parent_id, split_direction,
-		working_dir, scrollback_dump, notes, saved_at, host_snapshot, pane_index
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		working_dir, scrollback_dump, notes, saved_at, host_snapshot, pane_index, is_pinned
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -628,7 +646,7 @@ func (s *Store) SaveActiveSessions(states []SavedSessionState) error {
 		if _, err := stmt.Exec(
 			st.ID, st.HostID, st.Title, st.Protocol, st.TabIndex, st.SplitParentID,
 			st.SplitDirection, st.WorkingDir, st.ScrollbackDump, st.Notes, time.Now(),
-			st.HostSnapshot, st.PaneIndex,
+			st.HostSnapshot, st.PaneIndex, st.IsPinned,
 		); err != nil {
 			return err
 		}
@@ -664,8 +682,8 @@ func (s *Store) SaveActiveSessionsDelta(upserts []SavedSessionState, metadataOnl
 	if len(upserts) > 0 {
 		upsertStmt, err := tx.Prepare(`INSERT INTO saved_sessions (
 			id, host_id, title, protocol, tab_index, split_parent_id, split_direction,
-			working_dir, scrollback_dump, notes, saved_at, host_snapshot, pane_index
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			working_dir, scrollback_dump, notes, saved_at, host_snapshot, pane_index, is_pinned
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			host_id = excluded.host_id,
 			title = excluded.title,
@@ -678,7 +696,8 @@ func (s *Store) SaveActiveSessionsDelta(upserts []SavedSessionState, metadataOnl
 			notes = excluded.notes,
 			saved_at = excluded.saved_at,
 			host_snapshot = excluded.host_snapshot,
-			pane_index = excluded.pane_index`)
+			pane_index = excluded.pane_index,
+			is_pinned = excluded.is_pinned`)
 		if err != nil {
 			return err
 		}
@@ -688,7 +707,7 @@ func (s *Store) SaveActiveSessionsDelta(upserts []SavedSessionState, metadataOnl
 			if _, err := upsertStmt.Exec(
 				st.ID, st.HostID, st.Title, st.Protocol, st.TabIndex, st.SplitParentID,
 				st.SplitDirection, st.WorkingDir, st.ScrollbackDump, st.Notes, now,
-				st.HostSnapshot, st.PaneIndex,
+				st.HostSnapshot, st.PaneIndex, st.IsPinned,
 			); err != nil {
 				return err
 			}
@@ -699,7 +718,7 @@ func (s *Store) SaveActiveSessionsDelta(upserts []SavedSessionState, metadataOnl
 		metaStmt, err := tx.Prepare(`UPDATE saved_sessions SET
 			host_id = ?, title = ?, protocol = ?, tab_index = ?,
 			split_parent_id = ?, split_direction = ?, working_dir = ?,
-			notes = ?, saved_at = ?, host_snapshot = ?, pane_index = ?
+			notes = ?, saved_at = ?, host_snapshot = ?, pane_index = ?, is_pinned = ?
 		WHERE id = ?`)
 		if err != nil {
 			return err
@@ -710,7 +729,7 @@ func (s *Store) SaveActiveSessionsDelta(upserts []SavedSessionState, metadataOnl
 			if _, err := metaStmt.Exec(
 				st.HostID, st.Title, st.Protocol, st.TabIndex,
 				st.SplitParentID, st.SplitDirection, st.WorkingDir,
-				st.Notes, now, st.HostSnapshot, st.PaneIndex,
+				st.Notes, now, st.HostSnapshot, st.PaneIndex, st.IsPinned,
 				st.ID,
 			); err != nil {
 				return err

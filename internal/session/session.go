@@ -25,24 +25,22 @@ import (
 // GlobalClipboardHandler handles OSC 52 clipboard write events across sessions
 var GlobalClipboardHandler func(target, text string)
 
-// StreamSplitter splits output stream to PTY Slave, Logger, RingBuffer, DirectoryTracker, and OSC 52 parser
+// StreamSplitter splits output stream to PTY Slave, Logger, RingBuffer, DirectoryTracker, OSC 52, OSC 133, and Highlight rules
 type StreamSplitter struct {
 	slave   io.Writer
 	logger  *SessionLogger
 	tracker *sftp.DirectoryTracker
 	sess    *Session
 	osc52   *OSC52Parser
+	osc133  *OSC133Parser
 }
 
 func (w *StreamSplitter) Write(p []byte) (n int, err error) {
-	if w.slave != nil {
-		n, err = w.slave.Write(p)
-	} else {
-		n = len(p)
-	}
-
 	if w.osc52 != nil {
 		w.osc52.Feed(p)
+	}
+	if w.osc133 != nil {
+		w.osc133.Feed(p)
 	}
 	if w.logger != nil {
 		_, _ = w.logger.Write(p)
@@ -50,6 +48,7 @@ func (w *StreamSplitter) Write(p []byte) (n int, err error) {
 	if w.tracker != nil {
 		w.tracker.FeedBytes(p)
 	}
+	outBytes := p
 	if w.sess != nil {
 		w.sess.writeRecording(p)
 		if bytes.Contains(p, []byte("\x1b[?1004h")) {
@@ -58,6 +57,15 @@ func (w *StreamSplitter) Write(p []byte) (n int, err error) {
 			w.sess.SetFocusTracking(false)
 		}
 		w.sess.appendScrollback(p)
+		if hl := w.sess.getHighlighter(); hl != nil {
+			outBytes = hl.Process(p)
+		}
+	}
+	if w.slave != nil {
+		_, err = w.slave.Write(outBytes)
+		n = len(p)
+	} else {
+		n = len(p)
 	}
 	return n, err
 }
@@ -83,9 +91,11 @@ type Session struct {
 	VNCSession    *vnc.VNCSession
 	Worker        WorkerHandle
 
-	OnExit func(err error)
+	OnExit             func(err error)
 	OnDirectoryChanged func(path string)
 	OnSFTPReady        func(client *sftp.Client)
+	OnHealthChanged    func(stalled bool, reason string)
+	OnCommandFinished  func(exitCode int)
 
 	// Ring buffer for scrollback history and global search
 	scrollback   []byte
@@ -100,6 +110,10 @@ type Session struct {
 	workerRecording  bool
 	workerRecordPath string
 	recorderMu       sync.Mutex
+
+	// Optional regex output highlighter (auto-paused in alt-screen TUIs)
+	highlighter *Highlighter
+	highlightMu sync.RWMutex
 
 	lastRows  int
 	lastCols  int
@@ -218,6 +232,9 @@ func StartSessionWithJump(ctx context.Context, host *storage.Host, title string,
 
 // StartSessionWithBridge connects to host using an existing PTYBridge (e.g. from VTE Native PTY)
 func StartSessionWithBridge(ctx context.Context, host *storage.Host, title string, defaultLogsDir string, bridge *pty.PTYBridge, jumpClient *cryptoSsh.Client) (*Session, error) {
+	if bridge == nil {
+		return nil, fmt.Errorf("pty bridge is nil")
+	}
 	logger, _ := NewSessionLogger(host, defaultLogsDir)
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -235,6 +252,10 @@ func StartSessionWithBridge(ctx context.Context, host *storage.Host, title strin
 
 	if sess.Title == "" {
 		sess.Title = host.Name
+	}
+
+	if hlEnabled, hlRules := GetGlobalHighlightConfig(); hlEnabled && len(hlRules) > 0 {
+		sess.SetHighlightConfig(hlEnabled, hlRules)
 	}
 
 	// Setup Directory Tracker
@@ -264,6 +285,11 @@ func StartSessionWithBridge(ctx context.Context, host *storage.Host, title strin
 				GlobalClipboardHandler(target, text)
 			}
 		}),
+		osc133: NewOSC133Parser(func(exitCode int) {
+			if sess.OnCommandFinished != nil {
+				sess.OnCommandFinished(exitCode)
+			}
+		}),
 	}
 
 	// Start protocol driver
@@ -281,6 +307,11 @@ func StartSessionWithBridge(ctx context.Context, host *storage.Host, title strin
 		sshSess.OnExit = func(exitErr error) {
 			if sess.OnExit != nil {
 				sess.OnExit(exitErr)
+			}
+		}
+		sshSess.OnHealthChanged = func(stalled bool, reason string) {
+			if sess.OnHealthChanged != nil {
+				sess.OnHealthChanged(stalled, reason)
 			}
 		}
 

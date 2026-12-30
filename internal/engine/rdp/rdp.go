@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/darakcheeff/pac/internal/engine/cloudflare"
+	"github.com/darakcheeff/pac/internal/engine/keepassxc"
 	"github.com/darakcheeff/pac/internal/storage"
 	cryptoSsh "golang.org/x/crypto/ssh"
 )
@@ -71,6 +72,21 @@ func fileExecutable(p string) bool {
 
 // ConnectRDP initiates an RDP session with optional SSH jump bastion tunnel and XEmbed socket
 func ConnectRDP(ctx context.Context, host *storage.Host, socketXID uint, jumpClient *cryptoSsh.Client) (*RDPSession, error) {
+	if host != nil && host.UseKeePassXC {
+		hCopy := *host
+		if u, p, kErr := keepassxc.LookupHostCredentials(keepassxc.GetRuntimeAssociation(), &hCopy); kErr == nil {
+			if u != "" && hCopy.Username == "" {
+				hCopy.Username = u
+			}
+			if p != "" {
+				hCopy.Password = p
+			}
+			log.Printf("[RDP] Loaded credentials from KeePassXC for %s", hCopy.Name)
+		} else {
+			log.Printf("[RDP] KeePassXC lookup failed for %s: %v", hCopy.Name, kErr)
+		}
+		host = &hCopy
+	}
 	binPath, err := ResolveRDPBinary()
 	if err != nil {
 		return nil, err

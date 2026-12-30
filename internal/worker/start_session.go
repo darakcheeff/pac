@@ -93,6 +93,16 @@ func StartWorkerSession(
 	sp.OnRecordChanged = func(recording bool, path string) {
 		sess.SetWorkerRecordingState(recording, path)
 	}
+	sp.OnHealthChanged = func(stalled bool, reason string) {
+		if sess.OnHealthChanged != nil {
+			sess.OnHealthChanged(stalled, reason)
+		}
+	}
+	sp.OnCommandFinished = func(exitCode int) {
+		if sess.OnCommandFinished != nil {
+			sess.OnCommandFinished(exitCode)
+		}
+	}
 
 	switch host.Protocol {
 	case storage.ProtoLocal:

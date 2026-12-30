@@ -140,6 +140,15 @@ func ShowHostEditorDialog(parent *gtk.Window, store *storage.Store, host *storag
 	topGrid.Attach(lblDesc, 0, 3, 1, 1)
 	topGrid.Attach(entryDesc, 1, 3, 1, 1)
 
+	// 5. Tags
+	lblTags, _ := gtk.LabelNew(i18n.T("Теги:", "Tags:"))
+	lblTags.SetHAlign(gtk.ALIGN_END)
+	entryTags, _ := gtk.EntryNew()
+	entryTags.SetPlaceholderText(i18n.T("через запятую, например: prod, web, db", "comma-separated, e.g. prod, web, db"))
+	entryTags.SetText(host.Tags)
+	topGrid.Attach(lblTags, 0, 4, 1, 1)
+	topGrid.Attach(entryTags, 1, 4, 1, 1)
+
 	mainVBox.PackStart(topGrid, false, false, 0)
 
 	// Notebook for Tabbed Parameters
@@ -983,6 +992,10 @@ func ShowHostEditorDialog(parent *gtk.Window, store *storage.Store, host *storag
 	tabNotesLabel := createTabLabel(i18n.T("Заметки", "Notes"))
 	notebook.AppendPage(notesBox, tabNotesLabel)
 
+	kpAgentSec := buildKeePassAgentSection(store, host)
+	tabKPLabel := createTabLabel("KeePassXC / Agent")
+	notebook.AppendPage(kpAgentSec.Box, tabKPLabel)
+
 	// --- Dynamic Protocol Visibility Switcher ---
 	updateProtocolVisibility := func() {
 		proto := comboProto.GetActiveID()
@@ -1170,6 +1183,7 @@ func ShowHostEditorDialog(parent *gtk.Window, store *storage.Store, host *storag
 		host.Name, _ = entryName.GetText()
 		host.GroupID = comboGroup.GetActiveID()
 		host.Description, _ = entryDesc.GetText()
+		host.Tags, _ = entryTags.GetText()
 		proto := comboProto.GetActiveID()
 		host.Protocol = storage.Protocol(proto)
 
@@ -1245,6 +1259,7 @@ func ShowHostEditorDialog(parent *gtk.Window, store *storage.Store, host *storag
 
 		host.X11Forwarding = chkX11.GetActive()
 		host.AutoSFTP = chkSFTP.GetActive()
+		kpAgentSec.applyToHost(host)
 		host.SSHKeepAliveInterval = int(spinKeepAlive.GetValue())
 		host.WoLEnabled = chkWoL.GetActive()
 		wolMAC, _ := entryWoLMAC.GetText()

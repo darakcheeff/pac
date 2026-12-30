@@ -85,11 +85,20 @@ type TerminalPane struct {
 	Terminal            *vte.Terminal
 	Box                 *gtk.Box
 	Search              *SearchBar
+	StallOverlay        *PaneStallOverlay
 	TabItem             *TabItem
 	ParentSessionID     string
 	SplitDirection      string
 	HasUnreadActivity   bool
 	HasUnsavedChanges   bool
+	IsStalled           bool
+	StallReason         string
+	ActivityMode        ActivityMonitorMode
+	SilenceTimeoutSec   int
+	silenceTimer        glib.SourceHandle
+	HasSilenceAlert     bool
+	HasCommandAlert     bool
+	LastCommandFailed   bool
 	hoverFocusSent      bool
 	ignoreActivityUntil time.Time
 	lastScreenText      string
@@ -179,10 +188,12 @@ type TabItem struct {
 	Session        *session.Session
 	Label          *gtk.Label
 	TabBox         *gtk.Box
+	CloseBtn       *gtk.Button
 	EventBox       *gtk.EventBox
 	ContentBox     *gtk.Box
 	Panes          []*TerminalPane
 	FocusedPane    *TerminalPane
+	IsPinned       bool
 	TargetTabIndex int
 	DetachedWindow *gtk.Window
 	DetachedWinBox *gtk.Box
@@ -204,8 +215,10 @@ type TabView struct {
 	OnTabChanged           func(sess *session.Session)
 	OnTabClosed            func(sess *session.Session)
 	OnTabReordered         func()
-	OnSplitRequested       func(sess *session.Session, vertical bool)
-	OnDuplicateRequested   func(sess *session.Session)
+	OnSplitRequested         func(sess *session.Session, vertical bool)
+	OnSplitWithHostRequested func(tab *TabItem, host *storage.Host, vertical bool)
+	OnOpenBrowserTunnel      func(host *storage.Host)
+	OnDuplicateRequested     func(sess *session.Session)
 	OnDisconnectRequested  func(sess *session.Session, term *vte.Terminal)
 	OnReconnectRequested   func(sess *session.Session)
 	OnToggleNotesRequested func()
@@ -379,10 +392,11 @@ func (tv *TabView) UpdateTabTitle(item *TabItem) {
 	}
 
 	sep := fmt.Sprintf(` <span foreground="%s" weight="bold">+</span> `, tv.getSepColor())
-	fullMarkup := strings.Join(parts, sep)
+	prefix := formatTabStatusPrefix(item)
+	fullMarkup := glib.MarkupEscapeText(prefix) + strings.Join(parts, sep)
 	item.Label.SetMarkup(fullMarkup)
 
-	plainTitle := strings.Join(plainParts, " + ")
+	plainTitle := prefix + strings.Join(plainParts, " + ")
 	if tv.Notebook != nil && item.ContentBox != nil && tv.Notebook.PageNum(item.ContentBox) >= 0 {
 		tv.Notebook.SetMenuLabelText(item.ContentBox, plainTitle)
 	}
@@ -590,8 +604,6 @@ func (tv *TabView) createPane(item *TabItem, sess *session.Session, term *vte.Te
 	if scrollbar := term.CreateScrollbar(); scrollbar != nil {
 		termHBox.PackEnd(scrollbar, false, false, 0)
 	}
-	box.PackStart(termHBox, true, true, 0)
-
 	pane := &TerminalPane{
 		Session:             sess,
 		Terminal:            term,
@@ -599,8 +611,17 @@ func (tv *TabView) createPane(item *TabItem, sess *session.Session, term *vte.Te
 		Search:              searchBar,
 		TabItem:             item,
 		HasUnsavedChanges:   true,
+		SilenceTimeoutSec:   30,
 		ignoreActivityUntil: time.Now().Add(1500 * time.Millisecond),
 	}
+
+	stallOverlay := NewPaneStallOverlay(termHBox, func() {
+		if tv.OnReconnectRequested != nil && pane.Session != nil {
+			tv.OnReconnectRequested(pane.Session)
+		}
+	})
+	pane.StallOverlay = stallOverlay
+	box.PackStart(stallOverlay.Overlay, true, true, 0)
 
 	term.OnContentsChanged = func() {
 		if pane == nil || pane.TabItem == nil {
@@ -611,11 +632,26 @@ func (tv *TabView) createPane(item *TabItem, sess *session.Session, term *vte.Te
 			pane.HasUnsavedChanges = true
 			return
 		}
+		if pane.ActivityMode == ActivityModeOff {
+			pane.HasUnsavedChanges = true
+			return
+		}
 		// Unfocused pane: ignore TUI redraws caused by focus-out (\x1b[O), resize (SIGWINCH), or initial restore
 		if time.Now().Before(pane.ignoreActivityUntil) {
 			if pane.Terminal != nil {
 				pane.lastScreenText = strings.TrimSpace(pane.Terminal.GetVisibleCleanText())
 			}
+			return
+		}
+		if pane.ActivityMode == ActivityModeSilence {
+			pane.HasUnsavedChanges = true
+			pane.HasSilenceAlert = false
+			pane.scheduleSilenceCheck(tv)
+			return
+		}
+		if pane.ActivityMode == ActivityModeCommand {
+			// Command-only mode waits for OSC 133;D events
+			pane.HasUnsavedChanges = true
 			return
 		}
 		// Verify visible screen text actually changed (filters out pure ANSI cursor/attribute/status redraws in idle TUIs)
@@ -664,12 +700,9 @@ func (tv *TabView) createPane(item *TabItem, sess *session.Session, term *vte.Te
 			pane.TabItem.FocusedPane = pane
 			tv.UpdatePaneBorders(pane.TabItem)
 		}
-		pane.cancelPendingActivity()
-		if pane.HasUnreadActivity {
-			pane.HasUnreadActivity = false
-			if pane.TabItem != nil {
-				tv.UpdateTabTitle(pane.TabItem)
-			}
+		pane.clearActivityAlerts()
+		if pane.TabItem != nil {
+			tv.UpdateTabTitle(pane.TabItem)
 		}
 		if (!wasFocused || tv.lastActiveSession != curSess) && tv.OnTabChanged != nil {
 			tv.lastActiveSession = curSess
@@ -692,12 +725,9 @@ func (tv *TabView) createPane(item *TabItem, sess *session.Session, term *vte.Te
 			pane.TabItem.FocusedPane = pane
 			tv.UpdatePaneBorders(pane.TabItem)
 		}
-		pane.cancelPendingActivity()
-		if pane.HasUnreadActivity {
-			pane.HasUnreadActivity = false
-			if pane.TabItem != nil {
-				tv.UpdateTabTitle(pane.TabItem)
-			}
+		pane.clearActivityAlerts()
+		if pane.TabItem != nil {
+			tv.UpdateTabTitle(pane.TabItem)
 		}
 		if (!wasFocused || tv.lastActiveSession != curSess) && tv.OnTabChanged != nil {
 			tv.lastActiveSession = curSess
@@ -790,6 +820,7 @@ func (tv *TabView) AddTab(sess *session.Session, term *vte.Terminal) (*TabItem, 
 		Session:    sess,
 		Label:      titleLabel,
 		TabBox:     tabBox,
+		CloseBtn:   closeBtn,
 		EventBox:   eventBox,
 		ContentBox: contentBox,
 		Panes:      make([]*TerminalPane, 0),
@@ -839,7 +870,9 @@ func (tv *TabView) AddTab(sess *session.Session, term *vte.Terminal) (*TabItem, 
 			tv.showTabContextMenu(item, btnEvent.Time())
 			return true
 		} else if btnEvent.Button() == gdk.BUTTON_MIDDLE {
-			tv.CloseTab(item)
+			if !item.IsPinned {
+				tv.CloseTab(item)
+			}
 			return true
 		}
 		if page := tv.Notebook.PageNum(contentBox); page >= 0 {
@@ -907,6 +940,7 @@ func (tv *TabView) AddRDPTab(sess *session.Session, socket *gtk.Socket) (*TabIte
 		Session:    sess,
 		Label:      titleLabel,
 		TabBox:     tabBox,
+		CloseBtn:   closeBtn,
 		EventBox:   eventBox,
 		ContentBox: contentBox,
 		Panes:      make([]*TerminalPane, 0),
@@ -971,7 +1005,9 @@ func (tv *TabView) AddRDPTab(sess *session.Session, socket *gtk.Socket) (*TabIte
 			tv.showTabContextMenu(item, btnEvent.Time())
 			return true
 		} else if btnEvent.Button() == gdk.BUTTON_MIDDLE {
-			tv.CloseTab(item)
+			if !item.IsPinned {
+				tv.CloseTab(item)
+			}
 			return true
 		}
 		if page := tv.Notebook.PageNum(contentBox); page >= 0 {
@@ -1038,6 +1074,7 @@ func (tv *TabView) AddVNCTab(sess *session.Session, socket *gtk.Socket) (*TabIte
 		Session:    sess,
 		Label:      titleLabel,
 		TabBox:     tabBox,
+		CloseBtn:   closeBtn,
 		EventBox:   eventBox,
 		ContentBox: contentBox,
 		Panes:      make([]*TerminalPane, 0),
@@ -1102,7 +1139,9 @@ func (tv *TabView) AddVNCTab(sess *session.Session, socket *gtk.Socket) (*TabIte
 			tv.showTabContextMenu(item, btnEvent.Time())
 			return true
 		} else if btnEvent.Button() == gdk.BUTTON_MIDDLE {
-			tv.CloseTab(item)
+			if !item.IsPinned {
+				tv.CloseTab(item)
+			}
 			return true
 		}
 		if page := tv.Notebook.PageNum(contentBox); page >= 0 {
@@ -1484,7 +1523,9 @@ func (tv *TabView) AddTabWithPane(pane *TerminalPane) (*TabItem, error) {
 			tv.showTabContextMenu(item, btnEvent.Time())
 			return true
 		} else if btnEvent.Button() == gdk.BUTTON_MIDDLE {
-			tv.CloseTab(item)
+			if !item.IsPinned {
+				tv.CloseTab(item)
+			}
 			return true
 		}
 		if page := tv.Notebook.PageNum(contentBox); page >= 0 {
@@ -1796,16 +1837,16 @@ func (tv *TabView) CloseTab(item *TabItem) {
 	}
 }
 
-// CloseOtherTabs closes all tabs except the specified one
+// CloseOtherTabs closes all non-pinned tabs except the specified one
 func (tv *TabView) CloseOtherTabs(keepItem *TabItem) {
 	for _, it := range append([]*TabItem(nil), tv.items...) {
-		if it != keepItem {
+		if it != keepItem && !it.IsPinned {
 			tv.CloseTab(it)
 		}
 	}
 }
 
-// CloseTabsToRight closes all tabs to the right of the specified one
+// CloseTabsToRight closes all non-pinned tabs to the right of the specified one
 func (tv *TabView) CloseTabsToRight(fromItem *TabItem) {
 	idx := -1
 	for i, it := range tv.items {
@@ -1816,15 +1857,19 @@ func (tv *TabView) CloseTabsToRight(fromItem *TabItem) {
 	}
 	if idx >= 0 && idx < len(tv.items)-1 {
 		for i := len(tv.items) - 1; i > idx; i-- {
-			tv.CloseTab(tv.items[i])
+			if !tv.items[i].IsPinned {
+				tv.CloseTab(tv.items[i])
+			}
 		}
 	}
 }
 
-// CloseAllTabs closes all open tabs
+// CloseAllTabs closes all non-pinned open tabs
 func (tv *TabView) CloseAllTabs() {
 	for _, it := range append([]*TabItem(nil), tv.items...) {
-		tv.CloseTab(it)
+		if !it.IsPinned {
+			tv.CloseTab(it)
+		}
 	}
 }
 
@@ -1945,7 +1990,33 @@ func (tv *TabView) showTabContextMenu(item *TabItem, eventTime uint32) {
 	mGoto.SetSubmenu(gotoSubmenu)
 	menu.Append(mGoto)
 
-	// 2. Detach TAB to a new Window
+	// 2. Pin / Unpin TAB
+	pinLabel := i18n.T("📌 Закрепить вкладку", "📌 Pin Tab")
+	if item != nil && item.IsPinned {
+		pinLabel = i18n.T("Открепить вкладку (Unpin)", "Unpin Tab")
+	}
+	mPin, _ := gtk.MenuItemNewWithLabel(pinLabel)
+	mPin.Connect("activate", func() {
+		tv.TogglePinTab(item)
+	})
+	menu.Append(mPin)
+
+	// 2a. Activity Monitor mode submenu
+	menu.Append(tv.buildActivityMonitorSubmenu(item))
+
+	// 2b. Open Browser via Tunnel (for SSH sessions)
+	if item != nil && item.Session != nil && item.Session.Host != nil && item.Session.Host.Protocol == storage.ProtoSSH {
+		h := item.Session.Host
+		mBrowser, _ := gtk.MenuItemNewWithLabel(i18n.T("🌐 Открыть браузер через туннель...", "🌐 Open Browser via Tunnel..."))
+		mBrowser.Connect("activate", func() {
+			if tv.OnOpenBrowserTunnel != nil {
+				tv.OnOpenBrowserTunnel(h)
+			}
+		})
+		menu.Append(mBrowser)
+	}
+
+	// 2c. Detach TAB to a new Window
 	mDetach, _ := gtk.MenuItemNewWithLabel(i18n.T("Открепить вкладку в новое окно", "Detach TAB to a new Window"))
 	mDetach.SetSensitive(item != nil && item.DetachedWindow == nil)
 	mDetach.Connect("activate", func() {
@@ -2255,6 +2326,14 @@ func (tv *TabView) buildSplitSubmenu(currentTab *TabItem, sess *session.Session,
 		}
 	})
 	sub.Append(mNewTerm)
+
+	mPickHost, _ := gtk.MenuItemNewWithLabel(i18n.T("Выбрать другой хост (SSH/RDP/VNC)...", "Split with another host (SSH/RDP/VNC)..."))
+	mPickHost.Connect("activate", func() {
+		if tv.OnSplitWithHostRequested != nil {
+			tv.OnSplitWithHostRequested(currentTab, nil, vertical)
+		}
+	})
+	sub.Append(mPickHost)
 
 	var otherTabs []*TabItem
 	for _, t := range tv.items {

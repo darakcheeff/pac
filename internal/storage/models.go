@@ -53,6 +53,7 @@ type Host struct {
 	GroupID     string      `json:"group_id"`
 	Name        string      `json:"name"`
 	Description string      `json:"description"`
+	Tags        string      `json:"tags,omitempty"` // Comma-separated tags (e.g. "prod,web,eu")
 	Protocol    Protocol    `json:"protocol"`
 	Host        string      `json:"host"`
 	Port        int         `json:"port"`
@@ -63,12 +64,18 @@ type Host struct {
 	KeyPass     string      `json:"key_pass,omitempty"`
 
 	// SSH advanced options
-	X11Forwarding        bool          `json:"x11_forwarding"`
-	ProxyJumpHost        string        `json:"proxy_jump_host"`
-	PortForwards         []PortForward `json:"port_forwards"`
-	AutoSFTP             bool          `json:"auto_sftp"`
-	SSHKeepAliveInterval int           `json:"ssh_keepalive_interval"` // Interval in seconds (default 15, 0 to disable)
-	SSHKeepAliveCountMax int           `json:"ssh_keepalive_count_max"` // Max missed keepalives before drop (default 3)
+	X11Forwarding          bool          `json:"x11_forwarding"`
+	ProxyJumpHost          string        `json:"proxy_jump_host"`
+	PortForwards           []PortForward `json:"port_forwards"`
+	AutoSFTP               bool          `json:"auto_sftp"`
+	SSHKeepAliveInterval   int           `json:"ssh_keepalive_interval"` // Interval in seconds (default 15, 0 to disable)
+	SSHKeepAliveCountMax   int           `json:"ssh_keepalive_count_max"` // Max missed keepalives before drop (default 3)
+	SSHAgentKeyFingerprint string        `json:"ssh_agent_key_fp,omitempty"` // Optional SHA-256 fingerprint to pin a single key from SSH Agent / KeePassXC
+	SSHAgentForwarding     bool          `json:"ssh_agent_forwarding"`
+
+	// KeePassXC Browser Protocol credentials
+	UseKeePassXC bool   `json:"use_keepassxc"`
+	KeePassXCURL string `json:"keepassxc_url,omitempty"`
 
 	// Wake-on-LAN options
 	WoLEnabled   bool   `json:"wol_enabled"`
@@ -154,6 +161,7 @@ type SavedSessionState struct {
 	// HostSnapshot stores full host config for hosts not saved in the DB (e.g. Quick Connect).
 	// If non-empty, used instead of looking up HostID in the hosts table.
 	HostSnapshot string `json:"host_snapshot,omitempty"`
+	IsPinned     bool   `json:"is_pinned,omitempty"`
 }
 
 // AppSettings represents global application configuration

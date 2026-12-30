@@ -10,6 +10,7 @@ type WorkerHandle interface {
 	StartRecording(dir string, cols, rows int) error
 	StopRecording() error
 	NotifyDirectory(path string) error
+	SetHighlightConfig(enabled bool, rules []HighlightRule) error
 	IsAlive() bool
 	Close() error
 }
